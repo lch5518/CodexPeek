@@ -731,11 +731,12 @@ impl AppRuntime {
                 Err(SelfUpdateError::Network | SelfUpdateError::TooLarge) => {
                     UpdateCheckNotice::DownloadFailed
                 }
-                Err(
-                    SelfUpdateError::InvalidMetadata
-                    | SelfUpdateError::SelectionMismatch
-                    | SelfUpdateError::Integrity,
-                ) => UpdateCheckNotice::VerificationFailed,
+                Err(SelfUpdateError::SelectionMismatch) => {
+                    return presentation.record_selection_mismatch();
+                }
+                Err(SelfUpdateError::InvalidMetadata | SelfUpdateError::Integrity) => {
+                    UpdateCheckNotice::VerificationFailed
+                }
                 Err(_) => UpdateCheckNotice::InstallFailed,
             };
             presentation.record_install_notice(notice);

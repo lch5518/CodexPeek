@@ -320,7 +320,44 @@ fn failed_install_preparation_releases_the_install_latch_for_retry() {
         presentation.take_user_notice(),
         Some(UpdateCheckNotice::VerificationFailed)
     );
+    assert_eq!(
+        presentation.begin_user_action(),
+        UpdateUserAction::Open(update.clone())
+    );
     assert!(presentation.queue_install_request(update));
+}
+
+#[test]
+fn selection_mismatch_requires_a_fresh_check_and_new_install_consent() {
+    let presentation = UpdatePresentation::default();
+    let selected = available_update("2.0.0");
+    let latest = available_update("2.1.0");
+    presentation.begin_check(UpdateCheckIntent::Automatic);
+    presentation.record_result(Ok(Some(selected.clone())));
+    assert!(presentation.queue_install_request(selected.clone()));
+    assert_eq!(presentation.take_install_request(), Some(selected.clone()));
+
+    presentation.record_selection_mismatch();
+    assert_eq!(presentation.status(), UpdatePresentationStatus::Failed);
+    assert_eq!(
+        presentation.take_user_notice(),
+        Some(UpdateCheckNotice::VerificationFailed)
+    );
+    assert!(presentation.available_update().is_none());
+    assert!(!presentation.queue_install_request(selected.clone()));
+    assert_eq!(
+        presentation.begin_user_action(),
+        UpdateUserAction::StartCheck
+    );
+
+    presentation.record_result(Ok(Some(latest.clone())));
+    assert_eq!(
+        presentation.take_user_notice(),
+        Some(UpdateCheckNotice::Available(latest.clone()))
+    );
+    assert!(presentation.take_install_request().is_none());
+    assert!(!presentation.queue_install_request(selected));
+    assert!(presentation.queue_install_request(latest));
 }
 
 #[test]
