@@ -390,6 +390,48 @@ fn stale_pace_does_not_expose_an_old_consumption_speed() {
 }
 
 #[test]
+fn refresh_interval_changes_immediately_recheck_forecast_and_pace_freshness() {
+    let root = TestRoot::new("refresh-interval");
+    let id = UsageProfileId::System;
+    let kind = WindowKind::Primary;
+    let service = UsageForecastService::start(
+        UsageHistoryStore::for_root(&root.0),
+        [id],
+        ForecastPolicy::new(Duration::from_secs(5 * 60)),
+    );
+    let now = SystemTime::now();
+    let reset = now + Duration::from_secs(2 * 60 * 60);
+    service.record_success(id, &usage(kind, 10.0, reset, now), now);
+    let forecast = wait_for_forecast(&service, id, kind, now);
+    let pace = service.pace_at(id, kind, now);
+    assert!(matches!(
+        pace,
+        Some(ConsumptionPaceAssessment::Measuring { .. })
+    ));
+
+    let later = now + Duration::from_secs(20 * 60);
+    let assert_stale = |at| {
+        assert_eq!(
+            service.forecast_at(id, kind, at),
+            Some(ForecastResult::Stale)
+        );
+        assert_eq!(
+            service.pace_at(id, kind, at),
+            Some(ConsumptionPaceAssessment::Unavailable)
+        );
+    };
+    assert_stale(later);
+    service.set_refresh_interval(Duration::from_secs(30 * 60));
+    assert_eq!(service.forecast_at(id, kind, later), Some(forecast));
+    assert_eq!(service.pace_at(id, kind, later), pace);
+    assert_stale(now + Duration::from_secs(60 * 60 + 1));
+
+    service.set_refresh_interval(Duration::from_secs(5 * 60));
+    assert_stale(later);
+    service.stop();
+}
+
+#[test]
 fn shutdown_flushes_history_for_a_restart() {
     let root = TestRoot::new("restart");
     let store = UsageHistoryStore::for_root(&root.0);

@@ -428,7 +428,10 @@ fn decode_history(bytes: &[u8], now: SystemTime) -> Option<UsageHistory> {
             parse_profile_id(&stored.profile_id)?,
             parse_window_kind(&stored.window_kind)?,
             stored.used_percent,
-            stored.resets_at.map(unix_time)?,
+            match stored.resets_at {
+                Some(seconds) => Some(unix_time(seconds)?),
+                None => None,
+            },
             unix_time(stored.observed_at)?,
             now,
         )
