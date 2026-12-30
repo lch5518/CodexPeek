@@ -382,8 +382,18 @@ impl UpdatePresentation {
             .take()
     }
 
-    /// Records the terminal result of the background self-update preparation once.
+    /// 설치 준비 결과를 기록합니다. 실패해도 같은 릴리스를 다시 선택할 수 있습니다.
     pub fn record_install_notice(&self, notice: UpdateCheckNotice) {
+        self.finish_install_preparation(notice, false);
+    }
+
+    /// 선택한 릴리스가 최신 정보와 달라지면 저장된 선택을 지우고 검증 실패를 알립니다.
+    /// 다음 수동 확인에서 다시 조회하며 새 릴리스를 설치하려면 별도 동의가 필요합니다.
+    pub fn record_selection_mismatch(&self) {
+        self.finish_install_preparation(UpdateCheckNotice::VerificationFailed, true);
+    }
+
+    fn finish_install_preparation(&self, notice: UpdateCheckNotice, selection_mismatch: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         if !inner.install_in_progress {
             return;
@@ -399,6 +409,9 @@ impl UpdatePresentation {
             UpdateCheckNotice::DownloadFailed
             | UpdateCheckNotice::VerificationFailed
             | UpdateCheckNotice::InstallFailed => {
+                if selection_mismatch {
+                    inner.available = None;
+                }
                 inner.status = UpdatePresentationStatus::Failed;
                 inner.pending_install_request = None;
                 inner.install_in_progress = false;
