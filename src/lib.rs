@@ -11,6 +11,7 @@ mod profile_poller;
 mod profile_settings;
 mod profiles;
 pub mod self_update;
+mod sessions;
 mod update_check;
 mod usage_forecast;
 mod usage_history;
@@ -18,7 +19,10 @@ pub mod windows;
 
 pub use app::{ProfileRuntimeCommand, ProfileRuntimeState};
 
-pub use config::{LanguagePreference, Settings, SettingsStore, StartupView, TaskbarDisplayMode};
+pub use config::{
+    LanguagePreference, ProjectDisplay, SessionOptions, Settings, SettingsStore, StartupView,
+    TaskbarDisplayMode, TooltipOptions,
+};
 pub use diagnostics::{
     aggregate_profile_diagnostics, diagnose_profile_contexts, inspect_settings_for_diagnostics,
     AsyncDiagnosticWriter, DiagnosticCode, DiagnosticLogger, ProfileDiagnosticRun,
@@ -54,6 +58,7 @@ pub use self_update::{
     ReleaseAsset, SelfUpdateError, SelfUpdateHttpClient, SelfUpdatePlatform, SelfUpdateProcess,
     SelfUpdateRelease, SpawnedUpdateHelper, UreqSelfUpdateHttpClient, VerifiedExecutable,
 };
+pub use sessions::{SessionKind, SessionLine, SessionPanel};
 pub use update_check::{
     AvailableUpdate, HttpResponse, ReleaseHttpClient, UpdateCheckError, UpdateCheckIntent,
     UpdateCheckNotice, UpdateCheckStart, UpdateChecker, UpdatePresentation,

@@ -2,6 +2,8 @@
 
 use std::io;
 
+mod marks;
+
 use windows::{
     core::{w, PCWSTR},
     Win32::{
@@ -10,11 +12,11 @@ use windows::{
             CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC,
             DeleteObject, DrawTextW, FillRect, GetDC, GetMonitorInfoW, MonitorFromWindow,
             ReleaseDC, SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER,
-            BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-            DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-            DT_RTLREADING, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_SWISS, FW_NORMAL,
-            FW_SEMIBOLD, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
-            PROOF_QUALITY, TRANSPARENT,
+            BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+            DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+            DT_NOPREFIX, DT_RIGHT, DT_RTLREADING, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+            FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+            OUT_DEFAULT_PRECIS, TRANSPARENT,
         },
         UI::{
             HiDpi::GetDpiForWindow,
@@ -36,7 +38,7 @@ use crate::windows::{
 };
 
 const USAGE_POPUP_CLASS: PCWSTR = w!("CodexUsageMonitor.UsagePopup.v1");
-const DAILY_USAGE_CHART_HEIGHT_LOGICAL: i32 = 53;
+const DAILY_USAGE_CHART_HEIGHT_LOGICAL: i32 = 38;
 const DAILY_USAGE_DATE_GAP_LOGICAL: i32 = 4;
 const DAILY_USAGE_DATE_HEIGHT_LOGICAL: i32 = 16;
 const DAILY_USAGE_DATE_WIDTH_LOGICAL: i32 = 44;
@@ -48,27 +50,51 @@ enum TextStyle {
     Label,
     Body,
     Headline,
-    Title,
+    Side,
+    Elapsed,
+    Period,
     Error,
+    Project,
+    SessionName,
+    SessionStatus(crate::SessionKind),
 }
 
 impl TextStyle {
     fn size(self) -> i32 {
         match self {
-            Self::Meta => 12,
+            Self::Meta
+            | Self::Project
+            | Self::SessionStatus(_)
+            | Self::Side
+            | Self::Elapsed
+            | Self::Period => 12,
             Self::Label => 14,
-            Self::Body | Self::Error => 13,
-            Self::Headline => 28,
-            Self::Title => 18,
+            Self::Body | Self::Error | Self::SessionName => 13,
+            Self::Headline => 18,
         }
     }
 
     fn weight(self) -> i32 {
-        if matches!(self, Self::Label | Self::Headline | Self::Title) {
+        if matches!(
+            self,
+            Self::Label | Self::Headline | Self::Project | Self::SessionStatus(_)
+        ) {
             FW_SEMIBOLD.0 as i32
         } else {
             FW_NORMAL.0 as i32
         }
+    }
+
+    fn single_line(self) -> bool {
+        matches!(
+            self,
+            Self::Project
+                | Self::SessionName
+                | Self::SessionStatus(_)
+                | Self::Elapsed
+                | Self::Side
+                | Self::Headline
+        )
     }
 }
 
@@ -88,43 +114,44 @@ struct PopupLayout {
     width: i32,
     height: i32,
     blocks: Vec<TextBlockLayout>,
+    icons: Vec<(Rect, Option<crate::SessionKind>)>,
     rules: Vec<Rect>,
     meters: Vec<UsageMeterLayout>,
-    insight: Option<Rect>,
     daily_usage: Option<Rect>,
 }
 
-/// 창 이름과 숫자를 같은 행에 두고 폭이 좁으면 한 열로 쌓습니다.
-///
-/// 입력·출력은 물리 픽셀입니다. RTL에서는 값의 위치만 반전하며 두 사용량 창의 순서는 유지합니다.
+/// 두 한도 기간을 같은 너비로 나누고 좁은 화면에서는 세로로 쌓습니다.
 fn popup_columns(width: i32, dpi: u32, rtl: bool) -> (Rect, Rect, bool) {
-    let scale = |value| logical_to_physical(value, dpi);
-    let padding = scale(20);
-    let full = Rect::new(padding, 0, (width - padding).max(padding + 1), 0);
-    if width < scale(320) {
+    let padding = logical_to_physical(20, dpi);
+    let full = Rect::new(padding, 0, width - padding, 0);
+    if width < logical_to_physical(340, dpi) {
         return (full, full, false);
     }
-    let number_width = scale(108);
-    let gap = scale(12);
+    let gap = logical_to_physical(20, dpi);
+    let column = (full.width() - gap) / 2;
+    let (a, b) = split_end(full, column, full.width() - column * 2, rtl);
+    (a, b, true)
+}
+
+/// 읽기 방향의 끝에서 고정 폭을 예약합니다. 이름이 길어도 시간과 상태를 덮지 않습니다.
+fn split_end(area: Rect, side: i32, gap: i32, rtl: bool) -> (Rect, Rect) {
     if rtl {
+        let edge = area.left + side;
         (
-            Rect::new(full.left + number_width + gap, 0, full.right, 0),
-            Rect::new(full.left, 0, full.left + number_width, 0),
-            true,
+            Rect::new(edge + gap, 0, area.right, 0),
+            Rect::new(area.left, 0, edge, 0),
         )
     } else {
+        let edge = area.right - side;
         (
-            Rect::new(full.left, 0, full.right - number_width - gap, 0),
-            Rect::new(full.right - number_width, 0, full.right, 0),
-            true,
+            Rect::new(area.left, 0, edge - gap, 0),
+            Rect::new(edge, 0, area.right, 0),
         )
     }
 }
 
-/// 표시 비율·초기화·소비 속도를 순서대로 측정해 단일 열 상세 화면을 만듭니다.
-///
-/// `compact`는 작업영역이 부족할 때 보조 설명과 그래프만 생략합니다. 숫자·단위·초기화·상태와
-/// 예측은 보존하며, 반환 높이가 여전히 너무 크면 호출자가 네이티브 툴팁으로 폴백합니다.
+/// 팝업에서 실제로 켜진 영역 사이에만 구분선을 넣습니다. 긴 번역과 좁은 화면은 줄을 바꿉니다.
+/// compact에서는 설명·그래프를 줄이되 세션의 상태와 시각, 한도와 초기화 정보는 보존합니다.
 fn allowance_layout(
     presentation: &UsagePopupPresentation,
     width: i32,
@@ -133,153 +160,296 @@ fn allowance_layout(
     compact: bool,
     mut measure: impl FnMut(&str, i32, TextStyle) -> i32,
 ) -> PopupLayout {
-    let scale = |value| logical_to_physical(value, dpi);
-    let padding = scale(20);
-    let full = Rect::new(padding, 0, width - padding, 0);
-    let (label, number, paired) = popup_columns(width, dpi, rtl);
+    use crate::localization as text;
+    let scale = |v| logical_to_physical(v, dpi);
+    let full = Rect::new(scale(20), 0, width - scale(20), 0);
     let mut blocks = Vec::new();
-    let mut rules = Vec::new();
+    let mut icons = Vec::new();
     let mut meters = Vec::new();
-    let mut add = |text: &str, area: Rect, top: &mut i32, style: TextStyle| {
-        if text.is_empty() {
+    let mut rules = Vec::new();
+    let mut add = |s: &str, area: Rect, y: &mut i32, style: TextStyle| {
+        if s.is_empty() {
             return;
         }
-        let height = measure(text, area.width().max(1), style).max(scale(style.size() + 6));
+        let h = if style.single_line() {
+            match style {
+                TextStyle::Side => scale(20),
+                TextStyle::Headline => scale(24),
+                TextStyle::Project => scale(20),
+                _ => scale(if compact { 20 } else { 26 }),
+            }
+        } else {
+            measure(s, area.width().max(1), style).max(scale(style.size() + 6))
+        };
         blocks.push(TextBlockLayout {
-            text: text.to_owned(),
-            rect: Rect::new(area.left, *top, area.right, top.saturating_add(height)),
+            text: s.to_owned(),
+            rect: Rect::new(area.left, *y, area.right, *y + h),
             style,
         });
-        *top = top.saturating_add(height);
+        *y += h;
     };
-    let mut top = padding;
-    add(
-        &presentation.profile_label,
-        full,
-        &mut top,
-        TextStyle::Title,
-    );
-    top += scale(4);
-    add(&presentation.lead_label, full, &mut top, TextStyle::Meta);
-    if let Some(status) = &presentation.status {
-        top += scale(8);
+    let mut first = true;
+    let mut section = |y: &mut i32| {
+        if !first {
+            *y += scale(if compact { 5 } else { 9 });
+            rules.push(Rect::new(full.left, *y, full.right, *y + scale(1)));
+            *y += scale(if compact { 6 } else { 10 });
+        }
+        first = false;
+    };
+    let header = |title: &str,
+                  detail: &str,
+                  y: &mut i32,
+                  put: &mut dyn FnMut(&str, Rect, &mut i32, TextStyle)| {
+        if detail.is_empty() || width < scale(300) {
+            put(title, full, y, TextStyle::Label);
+            put(detail, full, y, TextStyle::Side);
+        } else {
+            let (main, side) = split_end(full, scale(136).min(full.width() * 2 / 5), scale(8), rtl);
+            let mut other = *y;
+            put(title, main, y, TextStyle::Label);
+            put(detail, side, &mut other, TextStyle::Side);
+            *y = (*y).max(other);
+        }
+    };
+    let mut top = scale(12);
+    let options = presentation.tooltip;
+    if let Some(panel) = &presentation.sessions {
+        section(&mut top);
+        header(&panel.heading, &panel.more, &mut top, &mut add);
+        if !panel.lines.is_empty() {
+            top += scale(4);
+        }
+        for line in &panel.lines {
+            let offset = if line.nested { scale(17) } else { 0 };
+            let icon_left = if rtl {
+                full.right - offset - scale(14)
+            } else {
+                full.left + offset
+            };
+            let line_height = if line.kind.is_none() || compact {
+                20
+            } else {
+                26
+            };
+            let icon_top = top + (scale(line_height) - scale(14)) / 2;
+            icons.push((
+                Rect::new(
+                    icon_left,
+                    icon_top,
+                    icon_left + scale(14),
+                    icon_top + scale(14),
+                ),
+                line.kind,
+            ));
+            let mut row = full;
+            if rtl {
+                row.right = icon_left - scale(7);
+            } else {
+                row.left = icon_left + scale(21);
+            }
+            if let Some(kind) = line.kind {
+                let stacked = row.width() < scale(196);
+                let (name, info) = if stacked {
+                    (row, full)
+                } else {
+                    split_end(row, scale(130), scale(6), rtl)
+                };
+                let (status, time) = split_end(info, scale(51), scale(5), rtl);
+                let mut baseline = top;
+                add(&line.label, name, &mut top, TextStyle::SessionName);
+                if stacked {
+                    baseline = top;
+                }
+                let mut time_top = baseline;
+                add(
+                    &line.status,
+                    status,
+                    &mut baseline,
+                    TextStyle::SessionStatus(kind),
+                );
+                add(&line.elapsed, time, &mut time_top, TextStyle::Elapsed);
+                top = top.max(baseline).max(time_top);
+            } else {
+                add(&line.label, row, &mut top, TextStyle::Project);
+            }
+        }
+    }
+    let account = options.limits || options.pace || options.graph;
+    if account && !options.limits {
+        section(&mut top);
+        add(&presentation.profile_label, full, &mut top, TextStyle::Meta);
+    }
+    if options.limits {
+        section(&mut top);
+        let title = text::popup_limit_title(
+            presentation.language,
+            presentation.remaining,
+            &presentation.lead_label,
+        );
+        header(title, &presentation.profile_label, &mut top, &mut add);
+    }
+    if let Some(status) = presentation.status.as_ref().filter(|_| account) {
+        top += scale(3);
         let style = if presentation.data_state == crate::windows::WidgetDataState::Error {
             TextStyle::Error
         } else {
             TextStyle::Body
         };
         add(status, full, &mut top, style);
+        add(&presentation.last_success, full, &mut top, TextStyle::Meta);
     }
-    top += scale(16);
-    if presentation.rows.is_empty() {
-        add(
-            &presentation.lead_percent,
-            full,
-            &mut top,
-            TextStyle::Headline,
-        );
-    }
-    for row in &presentation.rows {
-        let mut label_bottom = top + scale(6);
-        add(&row.label, label, &mut label_bottom, TextStyle::Label);
-        let mut number_bottom = if paired { top } else { label_bottom };
-        add(
-            &row.percent_text,
-            number,
-            &mut number_bottom,
-            TextStyle::Headline,
-        );
-        top = label_bottom.max(number_bottom) + scale(6);
-        let track = Rect::new(full.left, top, full.right, top + scale(4));
-        meters.push(UsageMeterLayout {
-            rect: track,
-            fraction: if row.display_percent.is_finite() {
-                row.display_percent.clamp(0.0, 100.0) / 100.0
-            } else {
-                0.0
-            },
-            risk: crate::windows::ProfileUsageStatus::from_used_percent(row.used_percent),
-        });
-        top = track.bottom + scale(8);
-        if !row.reset_text.is_empty() {
+    if options.limits {
+        top += scale(3);
+        if presentation.rows.is_empty() {
             add(
-                &format!("{}: {}", presentation.reset_label, row.reset_text),
+                &presentation.lead_percent,
                 full,
                 &mut top,
-                TextStyle::Meta,
+                TextStyle::Headline,
             );
         }
-        top += scale(16);
-    }
-    if let Some(credits) = &presentation.reset_credits_text {
-        add(credits, full, &mut top, TextStyle::Meta);
-        top += scale(12);
-    }
-    let insight = if !presentation.rows.is_empty() {
-        let insight_top = top;
-        let inset = scale(12);
-        let inner = Rect::new(full.left + inset, 0, full.right - inset, 0);
-        top += inset;
-        add(
-            &presentation.pace_summary,
-            inner,
-            &mut top,
-            TextStyle::Label,
-        );
-        if !compact {
-            if let Some(detail) = &presentation.pace_detail {
-                top += scale(4);
-                add(detail, inner, &mut top, TextStyle::Meta);
+        let (leading, trailing, wide) = popup_columns(width, dpi, rtl);
+        let pair = wide && presentation.rows.len() == 2;
+        let mut bottom = top;
+        for (index, row) in presentation.rows.iter().enumerate() {
+            let area = if !pair {
+                full
+            } else if index == 0 {
+                leading
+            } else {
+                trailing
+            };
+            let (label, value) = split_end(area, scale(63), scale(4), rtl);
+            let mut left = top + scale(3);
+            let mut right = top;
+            add(&row.label, label, &mut left, TextStyle::Period);
+            add(&row.percent_text, value, &mut right, TextStyle::Headline);
+            let y = left.max(right) + scale(3);
+            let track = Rect::new(area.left, y, area.right, y + scale(4));
+            meters.push(UsageMeterLayout {
+                rect: track,
+                fraction: if row.display_percent.is_finite() {
+                    row.display_percent.clamp(0.0, 100.0) / 100.0
+                } else {
+                    0.0
+                },
+                risk: crate::windows::ProfileUsageStatus::from_used_percent(row.used_percent),
+            });
+            let mut end = track.bottom;
+            if !row.reset_text.is_empty() {
+                end += scale(4);
+                let reset = text::popup_reset(
+                    presentation.language,
+                    &presentation.reset_label,
+                    &row.reset_text,
+                );
+                add(&reset, area, &mut end, TextStyle::Meta);
+            }
+            bottom = bottom.max(end);
+            if !pair {
+                top = bottom + scale(6);
             }
         }
-        if !presentation.forecasts.is_empty() {
-            top += scale(12);
+        top = bottom;
+        if let Some(credits) = &presentation.reset_credits_text {
+            top += scale(3);
+            add(credits, full, &mut top, TextStyle::Meta);
+        }
+    }
+    let has_pace = !presentation.pace_summary.is_empty()
+        || !presentation.forecasts.is_empty()
+        || !options.limits;
+    if options.pace && has_pace {
+        section(&mut top);
+        if let Some((basis, detail)) = &presentation.compact_pace {
+            header(&presentation.pace_title, basis, &mut top, &mut add);
+            top += scale(4);
+            add(detail, full, &mut top, TextStyle::Period);
+        } else {
+            add(&presentation.pace_title, full, &mut top, TextStyle::Label);
+            top += scale(3);
             add(
-                &presentation.forecast_label,
-                inner,
+                &presentation.pace_summary,
+                full,
                 &mut top,
-                TextStyle::Meta,
+                TextStyle::Period,
             );
+            if let Some(detail) = presentation.pace_detail.as_ref().filter(|_| !compact) {
+                add(detail, full, &mut top, TextStyle::Meta);
+            }
             for forecast in &presentation.forecasts {
-                add(&forecast.detail, inner, &mut top, TextStyle::Body);
+                if forecast.detail != presentation.pace_summary {
+                    add(&forecast.detail, full, &mut top, TextStyle::Period);
+                }
+            }
+            if presentation.pace_summary.is_empty() && presentation.forecasts.is_empty() {
+                add(
+                    crate::localized_text(
+                        crate::LocalizationKey::Unavailable,
+                        presentation.language,
+                    ),
+                    full,
+                    &mut top,
+                    TextStyle::Meta,
+                );
             }
         }
-        top += inset;
-        Some(Rect::new(full.left, insight_top, full.right, top))
-    } else {
-        None
-    };
-    let daily_usage = if !compact && !presentation.daily_token_usage.is_empty() {
-        top += scale(16);
-        add(
-            &presentation.daily_usage_label,
-            full,
+    }
+    let daily_usage = if options.graph && !compact && !presentation.daily_token_usage.is_empty() {
+        section(&mut top);
+        header(
+            &presentation.graph_title,
+            presentation.graph_total.as_deref().unwrap_or_default(),
             &mut top,
-            TextStyle::Meta,
+            &mut add,
         );
-        top += scale(8);
+        top += scale(7);
         let chart = Rect::new(
             full.left,
             top,
             full.right,
             top + daily_usage_chart_height(dpi),
         );
-        top = chart.bottom + scale(DAILY_USAGE_DATE_GAP_LOGICAL + DAILY_USAGE_DATE_HEIGHT_LOGICAL);
+        top = chart.bottom;
+        if options.dates {
+            top += scale(DAILY_USAGE_DATE_GAP_LOGICAL + DAILY_USAGE_DATE_HEIGHT_LOGICAL);
+        }
         Some(chart)
     } else {
+        if options.graph && !options.limits && presentation.daily_token_usage.is_empty() {
+            section(&mut top);
+            add(
+                &format!(
+                    "{} · {}",
+                    presentation.daily_usage_label,
+                    crate::localized_text(
+                        crate::LocalizationKey::Unavailable,
+                        presentation.language
+                    )
+                ),
+                full,
+                &mut top,
+                TextStyle::Meta,
+            );
+        }
         None
     };
-    top += scale(14);
-    rules.push(Rect::new(full.left, top, full.right, top + scale(1)));
-    top += scale(8);
-    add(&presentation.last_success, full, &mut top, TextStyle::Meta);
+    if !account && presentation.sessions.is_none() {
+        add(
+            crate::localized_text(crate::LocalizationKey::Unavailable, presentation.language),
+            full,
+            &mut top,
+            TextStyle::Meta,
+        );
+    }
     PopupLayout {
         width,
-        height: top + padding,
+        height: top + scale(12),
         blocks,
+        icons,
         rules,
         meters,
-        insight,
         daily_usage,
     }
 }
@@ -336,13 +506,6 @@ fn daily_date_bounds(area: Rect, slot: Rect, count: usize, dpi: u32) -> Rect {
     let center = slot.left + slot.width() / 2;
     let left = (center - width / 2).clamp(area.left, area.right - width);
     Rect::new(left, area.top, left + width, area.bottom)
-}
-
-fn daily_chart_bounds(area: Rect, dpi: u32) -> Rect {
-    // 양 끝 날짜가 막대 중앙에 놓이도록 레이블 너비의 절반을 여백으로 남깁니다.
-    let inset =
-        logical_to_physical(DAILY_USAGE_DATE_WIDTH_LOGICAL, dpi).min(area.width().max(0)) / 2;
-    Rect::new(area.left + inset, area.top, area.right - inset, area.bottom)
 }
 
 fn popup_render_size(requested: (i32, i32), bounds: Rect) -> Option<(i32, i32)> {
@@ -404,7 +567,12 @@ pub(super) unsafe fn show(
     if width < logical_to_physical(200, dpi) {
         return Err(io::Error::other("popup work area is too narrow"));
     }
-    let max_height = logical_to_physical(560, dpi).min(
+    let height_limit = if presentation.sessions.is_some() {
+        720
+    } else {
+        560
+    };
+    let max_height = logical_to_physical(height_limit, dpi).min(
         (monitor_info.rcWork.bottom - monitor_info.rcWork.top)
             .saturating_sub(margin.saturating_mul(2)),
     );
@@ -511,7 +679,7 @@ unsafe fn measure_wrapped_text_height(
         return fallback;
     }
 
-    let font = popup_font(dc, font_size, font_weight, dpi);
+    let font = popup_font(value, font_size, font_weight, dpi);
     let old_font = SelectObject(dc, font);
     let mut text: Vec<u16> = value.encode_utf16().collect();
     let mut rect = RECT {
@@ -665,14 +833,14 @@ unsafe fn paint_content(
     ] {
         fill(dc, rect, palette.border);
     }
-    if let Some(insight) = layout.insight {
-        fill(dc, insight, palette.surface);
+    for &(rect, kind) in &layout.icons {
+        marks::paint(dc, rect, kind, session_color(kind, palette));
     }
     for meter in &layout.meters {
         fill(dc, meter.rect, palette.separator);
         let fill_width = (f64::from(meter.rect.width()) * meter.fraction).round() as i32;
         let color = match meter.risk {
-            crate::windows::ProfileUsageStatus::Healthy => 0x0074_c748,
+            crate::windows::ProfileUsageStatus::Healthy => palette.accent,
             crate::windows::ProfileUsageStatus::Warning => 0x0023_a6f5,
             crate::windows::ProfileUsageStatus::Critical => 0x005c_5cff,
         };
@@ -698,18 +866,31 @@ unsafe fn paint_content(
     }
     for block in &layout.blocks {
         let color = match block.style {
-            TextStyle::Meta => palette.secondary_text,
+            TextStyle::Meta | TextStyle::Elapsed | TextStyle::Side | TextStyle::Project => {
+                palette.secondary_text
+            }
             TextStyle::Error => palette.danger,
+            TextStyle::SessionStatus(kind) => session_color(Some(kind), palette),
             _ => palette.text,
         };
         draw_formatted_text(
             dc,
             &block.text,
             block.rect,
-            popup_font(dc, block.style.size(), block.style.weight(), dpi),
+            popup_font(&block.text, block.style.size(), block.style.weight(), dpi),
             color,
-            if block.style == TextStyle::Headline {
-                wrapped_text_format(!rtl) & !DT_RTLREADING
+            if block.style.single_line() {
+                let trailing = matches!(
+                    block.style,
+                    TextStyle::Side | TextStyle::Elapsed | TextStyle::Headline
+                );
+                let align = if rtl != trailing { DT_RIGHT } else { DT_LEFT };
+                let format = align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+                if rtl {
+                    format | DT_RTLREADING
+                } else {
+                    format
+                }
             } else {
                 wrapped_text_format(rtl)
             },
@@ -724,21 +905,40 @@ unsafe fn paint_content(
             dpi,
             rtl,
         );
-        let date_top = chart.bottom + logical_to_physical(DAILY_USAGE_DATE_GAP_LOGICAL, dpi);
-        paint_daily_dates(
-            dc,
-            &presentation.daily_token_usage,
-            Rect::new(
-                chart.left,
-                date_top,
-                chart.right,
-                date_top + logical_to_physical(DAILY_USAGE_DATE_HEIGHT_LOGICAL, dpi),
-            ),
-            palette,
-            dpi,
-            rtl,
-            presentation.language,
-        );
+        if presentation.tooltip.dates {
+            let date_top = chart.bottom + logical_to_physical(DAILY_USAGE_DATE_GAP_LOGICAL, dpi);
+            paint_daily_dates(
+                dc,
+                &presentation.daily_token_usage,
+                Rect::new(
+                    chart.left,
+                    date_top,
+                    chart.right,
+                    date_top + logical_to_physical(DAILY_USAGE_DATE_HEIGHT_LOGICAL, dpi),
+                ),
+                palette,
+                dpi,
+                rtl,
+                presentation.language,
+            );
+        }
+    }
+}
+
+fn session_color(kind: Option<crate::SessionKind>, palette: PopupPalette) -> u32 {
+    use crate::SessionKind::*;
+    match kind {
+        Some(Running) => palette.accent,
+        Some(Completed) => palette.success,
+        Some(Failed) => palette.danger,
+        Some(Checking) => {
+            if palette.background == popup_palette(true).background {
+                0x0000_598d
+            } else {
+                0x0070_c1ff
+            }
+        }
+        _ => palette.secondary_text,
     }
 }
 
@@ -750,7 +950,6 @@ unsafe fn paint_daily_usage(
     dpi: u32,
     rtl: bool,
 ) {
-    let chart = daily_chart_bounds(chart, dpi);
     if daily_usage.is_empty() || chart.width() <= 0 || chart.height() <= 0 {
         return;
     }
@@ -786,7 +985,14 @@ unsafe fn paint_daily_usage(
             slot.right - (gap - gap / 2),
             chart.bottom,
         );
-        fill(dc, bar, palette.secondary_text);
+        let color = if index + 1 == daily_usage.len() {
+            palette.accent
+        } else if palette.background == popup_palette(true).background {
+            0x00c9_9d75
+        } else {
+            0x00b4_8860
+        };
+        fill(dc, bar, color);
     }
 }
 
@@ -804,9 +1010,7 @@ unsafe fn paint_daily_dates(
         return;
     }
     for index in indices {
-        let Some(slot) =
-            daily_usage_slot(daily_chart_bounds(area, dpi), index, daily_usage.len(), rtl)
-        else {
+        let Some(slot) = daily_usage_slot(area, index, daily_usage.len(), rtl) else {
             continue;
         };
         let label = crate::localization::localized_daily_date_label(
@@ -848,7 +1052,12 @@ unsafe fn fill(dc: HDC, rect: Rect, color: u32) {
     let _ = DeleteObject(HGDIOBJ(brush.0));
 }
 
-unsafe fn popup_font(_dc: HDC, size: i32, weight: i32, dpi: u32) -> HGDIOBJ {
+unsafe fn popup_font(text: &str, size: i32, weight: i32, dpi: u32) -> HGDIOBJ {
+    let face = if text.chars().any(|c| ('가'..='힣').contains(&c)) {
+        w!("Malgun Gothic")
+    } else {
+        w!("Segoe UI Variable")
+    };
     HGDIOBJ(
         CreateFontW(
             -logical_to_physical(size, dpi),
@@ -862,9 +1071,9 @@ unsafe fn popup_font(_dc: HDC, size: i32, weight: i32, dpi: u32) -> HGDIOBJ {
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
-            PROOF_QUALITY,
+            CLEARTYPE_QUALITY,
             u32::from(DEFAULT_PITCH.0 | FF_SWISS.0),
-            w!("Segoe UI Variable"),
+            face,
         )
         .0,
     )
@@ -884,7 +1093,7 @@ unsafe fn number_font(size: i32, dpi: u32) -> HGDIOBJ {
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
-            PROOF_QUALITY,
+            CLEARTYPE_QUALITY,
             u32::from(DEFAULT_PITCH.0 | FF_SWISS.0),
             w!("Segoe UI"),
         )
@@ -968,9 +1177,9 @@ mod tests {
     };
 
     use super::{
-        allowance_layout, apply_surface_alpha, daily_chart_bounds, daily_date_bounds,
-        daily_date_indices, daily_date_text_format, daily_usage_bar_height, daily_usage_slot,
-        popup_columns, popup_render_size, rounded_surface_alpha, wrapped_text_format, TextStyle,
+        allowance_layout, apply_surface_alpha, daily_date_bounds, daily_date_indices,
+        daily_date_text_format, daily_usage_bar_height, daily_usage_slot, popup_columns,
+        popup_render_size, rounded_surface_alpha, wrapped_text_format, TextStyle,
     };
     use crate::windows::widget::Rect;
 
@@ -1120,6 +1329,283 @@ mod tests {
     }
 
     #[test]
+    fn session_rows_are_bounded_mirrored_and_independent_of_usage_sections() {
+        use crate::windows::popup::{popup_palette, tests::ready_view, usage_popup_presentation};
+        use crate::{SessionKind, SessionLine, SessionPanel};
+
+        let mut view = ready_view();
+        view.usage_profile_label = "기본 계정".into();
+        view.primary.as_mut().unwrap().label = "5시간".into();
+        let week = view.secondary.as_mut().unwrap();
+        week.label = "7일".into();
+        week.forecast = crate::windows::ForecastView::ForecastAvailable {
+            line: "초기화 시점에 약 52% 남을 전망".into(),
+        };
+        view.consumption_pace.summary = "소비 속도 여유".into();
+        view.consumption_pace.detail = Some("최근 2시간 동안 2% 사용".into());
+        view.last_success = "방금 업데이트".into();
+        let mut lines = Vec::new();
+        for (index, (name, status, kind)) in [
+            ("툴팁 설정 개선", "진행 중", SessionKind::Running),
+            ("메뉴 동작 확인", "완료", SessionKind::Completed),
+            ("통합 테스트", "상태 미확인", SessionKind::Checking),
+            ("목록 내보내기", "중단", SessionKind::Interrupted),
+            (
+                "문서 검토 및 프로젝트별 세션 그룹의 레이아웃과 간격 조정",
+                "진행 중",
+                SessionKind::Running,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index == 0 || index == 2 {
+                lines.push(SessionLine {
+                    label: if index == 0 { "CodexPeek" } else { "자료실" }.into(),
+                    status: String::new(),
+                    elapsed: String::new(),
+                    kind: None,
+                    nested: false,
+                });
+            }
+            lines.push(SessionLine {
+                label: name.into(),
+                status: status.into(),
+                elapsed: if index == 2 { "15분 전" } else { "방금" }.into(),
+                kind: Some(kind),
+                nested: index < 4,
+            });
+        }
+        view.sessions = Some(std::sync::Arc::new(SessionPanel {
+            heading: "이 PC의 세션 5개".into(),
+            more: "2개 더 있음".into(),
+            lines,
+            badge: None,
+        }));
+        for flags in 0..8 {
+            view.tooltip.limits = flags & 1 != 0;
+            view.tooltip.pace = flags & 2 != 0;
+            view.tooltip.graph = flags & 4 != 0;
+            let presentation = usage_popup_presentation(&view, crate::Language::Korean);
+            for (dpi, logical_width) in [(96, 400), (120, 200), (144, 280), (192, 320)] {
+                let width = crate::windows::widget::logical_to_physical(logical_width, dpi);
+                for rtl in [true, false] {
+                    let layout =
+                        allowance_layout(&presentation, width, dpi, rtl, false, |_, _, _| 0);
+                    assert_eq!(layout.blocks[0].text, "이 PC의 세션 5개");
+                    assert_eq!(!layout.meters.is_empty(), view.tooltip.limits);
+                    assert_eq!(layout.icons.len(), 7);
+                    assert_eq!(layout.daily_usage.is_some(), view.tooltip.graph);
+                    let has_text = |s: &str| layout.blocks.iter().any(|block| block.text == s);
+                    assert_eq!(has_text("남은 한도"), view.tooltip.limits);
+                    assert_eq!(has_text(&presentation.pace_title), view.tooltip.pace);
+                    assert_eq!(has_text(&presentation.pace_summary), view.tooltip.pace);
+                    assert_eq!(has_text(&presentation.graph_title), view.tooltip.graph);
+                    assert_eq!(has_text(&presentation.profile_label), flags != 0);
+                    let paper = Rect::new(0, 0, width, layout.height);
+                    let mut pairs = 0;
+                    for (i, block) in layout.blocks.iter().enumerate() {
+                        assert!(block.rect.is_inside(paper));
+                        assert!(layout.blocks[i + 1..]
+                            .iter()
+                            .all(|other| !block.rect.intersects(other.rect)));
+                        if matches!(block.style, TextStyle::SessionStatus(_)) {
+                            let name = &layout.blocks[i - 1];
+                            assert_eq!(name.style, TextStyle::SessionName);
+                            let time = &layout.blocks[i + 1];
+                            assert_eq!(time.style, TextStyle::Elapsed);
+                            assert_eq!(time.rect.top, block.rect.top);
+                            assert_eq!(time.rect.left < block.rect.left, rtl);
+                            if logical_width == 200 {
+                                assert_eq!(name.rect.bottom, block.rect.top);
+                            } else {
+                                assert_eq!(name.rect.top, block.rect.top);
+                                assert_eq!(name.rect.left > block.rect.left, rtl);
+                            }
+                            pairs += 1;
+                        }
+                    }
+                    assert_eq!(pairs, 5);
+                    if dpi == 96 && !rtl && (flags == 0 || flags == 7) {
+                        crate::windows::test_render::surface(
+                            &format!("popup-sessions-{flags}"),
+                            width,
+                            layout.height,
+                            |dc| unsafe {
+                                super::paint_content(
+                                    dc,
+                                    &presentation,
+                                    popup_palette(flags == 0),
+                                    dpi,
+                                    rtl,
+                                    &layout,
+                                    (width, layout.height),
+                                );
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_activity_and_quota_card_render_in_both_themes() {
+        use crate::windows::popup::{popup_palette, tests::ready_view, usage_popup_presentation};
+        use crate::{Language, SessionKind, SessionLine, SessionPanel};
+        let mut view = ready_view();
+        view.usage_profile_label = "기본 Codex 계정".into();
+        view.tooltip.token_total = true;
+        let a = view.primary.as_mut().unwrap();
+        a.label = "5시간".into();
+        a.used_percent = 32.;
+        a.display_percent = 68.;
+        a.percent_text = "68%".into();
+        a.reset_text = "오후 5:30".into();
+        let b = view.secondary.as_mut().unwrap();
+        b.label = "7일".into();
+        b.used_percent = 58.;
+        b.display_percent = 42.;
+        b.percent_text = "42%".into();
+        b.reset_text = "내일 오전 9시".into();
+        view.consumption_pace.compact =
+            crate::localization::compact_pace_text(Language::Korean, "3시간", "1.2", "22", false);
+        view.daily_token_usage = [7, 14, 5, 13, 10, 21, 3, 2, 17, 9, 14, 20, 16, 11]
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| crate::DailyTokenUsage::new(format!("2026-12-{}", 17 + i), n * 1000))
+            .collect();
+        let lines = [
+            ("다온 2개", "", "", None, false),
+            (
+                "로그인 개선",
+                "진행 중",
+                "방금",
+                Some(SessionKind::Running),
+                true,
+            ),
+            (
+                "검색 화면 수정",
+                "최근 활동",
+                "21초 전",
+                Some(SessionKind::Checking),
+                true,
+            ),
+            (
+                "배포 문서 정리",
+                "완료",
+                "1분 전",
+                Some(SessionKind::Completed),
+                false,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, status, elapsed, kind, nested)| SessionLine {
+            label: name.into(),
+            status: status.into(),
+            elapsed: elapsed.into(),
+            kind,
+            nested,
+        })
+        .collect();
+        view.sessions = Some(std::sync::Arc::new(SessionPanel {
+            heading: "이 PC의 세션 6개".into(),
+            more: "3개 더 있음".into(),
+            badge: Some("진행 1".into()),
+            lines,
+        }));
+        let p = usage_popup_presentation(&view, Language::Korean);
+        for dpi in [96, 120, 144, 192] {
+            let width = crate::windows::widget::logical_to_physical(400, dpi);
+            // SAFETY: 아래의 메모리 DC와 테스트용 표면은 고정 예시 데이터만 사용합니다.
+            let layout = allowance_layout(&p, width, dpi, false, false, |text, w, s| unsafe {
+                super::measure_wrapped_text_height(text, w, s.size(), s.weight(), dpi, false)
+            });
+            assert_eq!(layout.rules.len(), 3);
+            assert_eq!(layout.meters[0].rect.top, layout.meters[1].rect.top);
+            assert!(layout
+                .blocks
+                .iter()
+                .any(|b| Some(&b.text) == p.graph_total.as_ref()));
+            assert!(layout.blocks.iter().any(|b| b.text == "최근 3시간 기준"));
+            assert!(layout
+                .icons
+                .iter()
+                .all(|(r, _)| layout.blocks.iter().all(|b| !b.rect.intersects(*r))));
+            assert!(layout.height <= crate::windows::widget::logical_to_physical(460, dpi));
+            for light in [true, false] {
+                crate::windows::test_render::surface(
+                    &format!("sessions-card-{dpi}-{light}"),
+                    width,
+                    layout.height,
+                    |dc| unsafe {
+                        super::paint_content(
+                            dc,
+                            &p,
+                            popup_palette(light),
+                            dpi,
+                            false,
+                            &layout,
+                            (width, layout.height),
+                        );
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn graph_dates_release_space_and_forecast_can_stand_alone() {
+        use crate::windows::popup::{tests::ready_view, usage_popup_presentation};
+        let mut view = ready_view();
+        view.tooltip.speed = false;
+        view.tooltip.basis = false;
+        view.tooltip.seven_days = false;
+        view.tooltip.reset_time = false;
+        let with_dates = usage_popup_presentation(&view, crate::Language::English);
+        let before = allowance_layout(&with_dates, 400, 96, false, false, |_, _, _| 0);
+        assert_eq!(before.meters.len(), 1);
+        assert!(before
+            .blocks
+            .iter()
+            .any(|block| block.text == with_dates.forecasts[0].detail));
+        assert!(before
+            .blocks
+            .iter()
+            .all(|block| block.text != view.consumption_pace.summary
+                && !block.text.contains("2026-08-11")));
+        view.tooltip.dates = false;
+        let no_dates = usage_popup_presentation(&view, crate::Language::English);
+        let after = allowance_layout(&no_dates, 400, 96, false, false, |_, _, _| 0);
+        assert_eq!(before.daily_usage, after.daily_usage);
+        assert_eq!(
+            before.height - after.height,
+            super::DAILY_USAGE_DATE_GAP_LOGICAL + super::DAILY_USAGE_DATE_HEIGHT_LOGICAL
+        );
+    }
+
+    #[test]
+    fn empty_graph_without_limits_does_not_invent_a_usage_row() {
+        use crate::windows::popup::{tests::ready_view, usage_popup_presentation};
+        let mut view = ready_view();
+        view.tooltip.limits = false;
+        view.tooltip.pace = false;
+        view.daily_token_usage.clear();
+        let presentation = usage_popup_presentation(&view, crate::Language::English);
+        let layout = allowance_layout(&presentation, 400, 96, false, false, |_, _, _| 0);
+        assert!(layout.meters.is_empty());
+        assert!(layout.daily_usage.is_none());
+        assert!(layout
+            .blocks
+            .iter()
+            .any(|block| block.text.contains(&presentation.daily_usage_label)));
+        assert!(!layout
+            .blocks
+            .iter()
+            .any(|block| block.text == presentation.lead_percent));
+    }
+
+    #[test]
     fn daily_usage_bar_height_preserves_zero_and_scales_positive_values() {
         assert_eq!(daily_usage_bar_height(50, 100, 80), 40);
         assert_eq!(daily_usage_bar_height(0, 0, 80), 0);
@@ -1172,7 +1658,8 @@ mod tests {
                         .iter()
                         .find(|block| block.text == next.percent_text)
                         .unwrap();
-                    assert!(reset.rect.bottom < next_value.rect.top);
+                    assert_eq!(value.rect.top, next_value.rect.top);
+                    assert!(layout.meters[index].rect.right < layout.meters[index + 1].rect.left);
                 }
             }
         }
@@ -1199,7 +1686,10 @@ mod tests {
                 style.size() + 6
             });
             assert!(layout.meters.is_empty());
-            assert!(layout.insight.is_none());
+            assert!(!layout
+                .blocks
+                .iter()
+                .any(|b| b.text == presentation.pace_title));
             assert!(layout.daily_usage.is_none());
             let status = layout
                 .blocks
@@ -1236,7 +1726,7 @@ mod tests {
         for dpi in [96, 120, 144, 192] {
             let width = crate::windows::widget::logical_to_physical(272, dpi);
             let area = Rect::new(20, 0, 20 + width, 28);
-            let chart = daily_chart_bounds(area, dpi);
+            let chart = area;
             for count in [1, 2, 3, 5, 14] {
                 for rtl in [false, true] {
                     let mut labels = Vec::new();
@@ -1251,7 +1741,12 @@ mod tests {
                             assert!(label.is_inside(area));
                             let center = slot.left + slot.width() / 2;
                             assert!(label.left <= center && center <= label.right);
-                            assert_eq!(label.left + label.width() / 2, center);
+                            // 첫날·마지막 날은 날짜가 영역 밖으로 나가지 않도록 안쪽으로 붙입니다.
+                            assert!(
+                                label.left == area.left
+                                    || label.right == area.right
+                                    || label.left + label.width() / 2 == center
+                            );
                             assert!(labels.iter().all(|other| !label.intersects(*other)));
                             labels.push(label);
                         }

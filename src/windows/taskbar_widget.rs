@@ -247,6 +247,42 @@ pub struct TaskbarLayout {
 }
 
 impl TaskbarLayout {
+    /// 첫 행 기간 영역을 기간과 진행 세션 수로 나눕니다. 입력 폭은 현재 글꼴로 잰 물리 픽셀입니다.
+    /// 좁은 위젯이거나 두 문구가 다 들어가지 않으면 기존 기간 영역을 그대로 쓰도록 `None`을 반환합니다.
+    pub(crate) fn session_badge_rects(
+        self,
+        dpi: u32,
+        rtl: bool,
+        label_width: i32,
+        badge_width: i32,
+    ) -> Option<(Rect, Rect)> {
+        let mut label = self.label?;
+        let scale = |n| logical_to_physical(n, dpi);
+        if self.window.width() < scale(180) || badge_width <= 0 || label_width < 0 {
+            return None;
+        }
+        // 대체 글꼴의 잉크 여백과 기간·진행 건수 사이의 간격을 남깁니다.
+        let width = badge_width.saturating_add(scale(4));
+        let gap = scale(6);
+        let reserved = label_width.saturating_add(scale(2) + gap);
+        if width.saturating_add(reserved) > label.width() {
+            return None;
+        }
+        let (min_left, max_right) = if rtl {
+            (label.left, label.right - reserved)
+        } else {
+            (label.left + reserved, label.right)
+        };
+        let left = ((self.window.width() - width) / 2).clamp(min_left, max_right - width);
+        let badge = Rect::new(left, label.top, left + width, label.bottom);
+        if rtl {
+            label.left = badge.right + gap;
+        } else {
+            label.right = badge.left - gap;
+        }
+        Some((label, badge))
+    }
+
     /// 실제 클라이언트 크기와 DPI에 맞춰 고정 영역을 계산합니다.
     pub fn for_size(width: i32, height: i32, dpi: u32) -> Self {
         Self::for_rows(width, height, dpi, true)
@@ -416,6 +452,46 @@ mod tests {
             secondary_progress,
         ] {
             assert!(rect.is_inside(layout.window));
+        }
+    }
+
+    #[test]
+    fn active_count_fits_between_period_and_percentage_at_supported_dpis() {
+        for dpi in [96, 120, 144, 192] {
+            let scale = |n| crate::windows::widget::logical_to_physical(n, dpi);
+            for width in [180, 208] {
+                for second in [false, true] {
+                    let layout = TaskbarLayout::for_rows(scale(width), scale(36), dpi, second);
+                    for rtl in [false, true] {
+                        let (label, badge) = layout
+                            .session_badge_rects(dpi, rtl, scale(32), scale(48))
+                            .unwrap();
+                        let original = layout.label.unwrap();
+                        assert!(label.is_inside(original) && badge.is_inside(original));
+                        assert!(label.width() >= scale(32) && badge.width() >= scale(48));
+                        assert!(!label.intersects(badge));
+                        assert!(!layout.percent.intersects(badge));
+                        assert!(!layout.progress.intersects(badge));
+                        assert!(!layout.dot.unwrap().intersects(badge));
+                        assert_eq!(label.left > badge.left, rtl);
+                        if width == 208 && !rtl {
+                            assert!((badge.left + badge.right - scale(width)).abs() <= 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn active_count_yields_to_usage_on_narrow_or_unmeasurable_rows() {
+        for width in [88, 99, 110, 140, 179] {
+            let layout = TaskbarLayout::for_size(width, 48, 96);
+            assert_eq!(layout.session_badge_rects(96, false, 12, 24), None);
+        }
+        let layout = TaskbarLayout::for_size(208, 48, 96);
+        for (label, badge) in [(32, 0), (110, 32), (24, i32::MAX)] {
+            assert_eq!(layout.session_badge_rects(96, true, label, badge), None);
         }
     }
 

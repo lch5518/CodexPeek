@@ -64,8 +64,56 @@ currently signed in.
 The monitor starts `codex app-server --stdio` as a local child process and exchanges JSONL messages over standard input and output.
 The installed Codex CLI handles its own authentication and may contact OpenAI under its existing configuration and network policy.
 
-The monitor requests only the signed-in state and usage windows needed for display.
+The monitor requests the signed-in state and usage windows needed for display.
+If you enable local session monitoring, it can also request the latest turn status.
 It does not start a Codex task or call `codex exec`.
+
+## Local sessions (optional)
+
+Right-click the widget or tray icon and open **Settings → Sessions → Monitor sessions (read-only local Codex DB)**.
+Monitoring and names are off by default. Enabling monitoring adds an active count where the
+taskbar has room. Hover for 2–5 entries, active first or newest first. Turn on **Show session
+and project names** to group sessions under a shared project heading, repeat the project
+on each row, or hide project names. A projectless session uses just its session name.
+
+**Settings → Tooltip sections** controls limits and reset times, pace and forecast details,
+and the last 7 or 14 days of token usage with optional dates and a total. These options affect
+the tooltip independently of the existing usage poller.
+
+The session worker checks the system Codex home's local database change counters every two
+seconds. It uses the latest turn of up to 64 recently updated, unarchived interactive sessions
+from the local `vscode` source. This can include an IDE using the same source. Active entries
+age out after 30 minutes without updates. Completed, failed and interrupted entries are shown
+for 15 minutes if enabled. A task waiting for input or approval can still appear in progress.
+An abrupt exit may leave a stale record. Counts are local to this PC, independent of the
+selected usage profile. No hooks are installed. See [data handling](SECURITY.md#data-handling--데이터-처리).
+
+After a conversation is reverted, Codex may store new turns under a separate rollout ID.
+The worker uses the ID in the indexed filename to find the current turn. It keeps the
+original conversation ID for session names, projects and CLI requests.
+
+Session monitoring never submits a prompt or starts a model turn. Its only CLI query
+after initialization is `thread/turns/list` for one turn per session without message items.
+After two consecutive failed checks, the worker waits for a session update before
+retrying. A missing or unsupported CLI pauses all session rechecks for five minutes.
+Local status checks continue during that pause.
+
+When a newer user activity timestamp has no matching turn in local history, the worker
+asks the local Codex CLI for the latest turn status of just those sessions. It batches up
+to four sessions, gives usage polling priority and caches confirmed endings. A follow-up
+message attached to the current running turn keeps its status. If a separate CLI reports
+an interruption with no end time, the actual state is uncertain. The tooltip shows
+**Updated** for the first five minutes after the last update and **Unknown** thereafter.
+Neither label counts toward the active badge. Elapsed time describes the latest update
+or confirmed end, not how long the task has been running.
+
+The tooltip shows a status icon and elapsed time for each session. The two limits share
+one row when space permits. Pace and token totals follow the selected tooltip options.
+
+The database schema is internal to Codex. If it is unavailable, locked or incompatible,
+the session section can show an unavailable state and retry while normal usage polling continues.
+Disabling monitoring releases both connections and stops the timer. New session and tooltip
+controls use English when the UI language is not Korean.
 
 ## Usage profiles
 

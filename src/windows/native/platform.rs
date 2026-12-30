@@ -18,10 +18,10 @@ use windows::{
             DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetDC, GetMonitorInfoW,
             GetStockObject, InvalidateRect, MonitorFromWindow, ReleaseDC, SelectObject, SetBkMode,
             SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS,
-            DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-            DT_RIGHT, DT_RTLREADING, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_MEDIUM, FW_NORMAL,
-            HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, NULL_PEN, OUT_DEFAULT_PRECIS,
-            PAINTSTRUCT, PROOF_QUALITY, TRANSPARENT,
+            DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER,
+            DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_RTLREADING, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
+            FW_MEDIUM, FW_NORMAL, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, NULL_PEN,
+            OUT_DEFAULT_PRECIS, PAINTSTRUCT, PROOF_QUALITY, TRANSPARENT,
         },
         System::{
             Com::{
@@ -198,7 +198,19 @@ struct WidgetSlot {
     mouse_tracking: bool,
     tooltip: HWND,
     tooltip_text: Vec<u16>,
-    usage_popup: HWND,
+    usage_popup: VisiblePopup,
+}
+
+#[derive(Default)]
+struct VisiblePopup {
+    hwnd: HWND,
+    sessions: Option<std::sync::Arc<crate::SessionPanel>>,
+}
+
+impl VisiblePopup {
+    fn needs_refresh(&self, view: &WidgetViewModel) -> bool {
+        self.hwnd != HWND::default() && self.sessions != view.sessions
+    }
 }
 
 pub(super) fn run(backend: &mut dyn UiBackend) -> io::Result<()> {
@@ -528,7 +540,7 @@ unsafe extern "system" fn widget_proc(
                 if widget.tooltip != HWND::default() && IsWindow(Some(widget.tooltip)).as_bool() {
                     let _ = DestroyWindow(widget.tooltip);
                 }
-                usage_popup::destroy(widget.usage_popup);
+                usage_popup::destroy(widget.usage_popup.hwnd);
             }
             if state.widgets.is_empty() {
                 state.lifecycle.widget_destroyed();
@@ -581,7 +593,7 @@ unsafe extern "system" fn widget_proc(
             widget.mouse_tracking = false;
             widget.hover.set_hovered(false);
             let popup = std::mem::take(&mut widget.usage_popup);
-            usage_popup::destroy(popup);
+            usage_popup::destroy(popup.hwnd);
             let _ = SetTimer(Some(hwnd), HOVER_TIMER_ID, 15, None);
             LRESULT(0)
         }
@@ -1066,7 +1078,7 @@ unsafe fn create_detached_widget(state_pointer: *mut NativeState<'_>) -> io::Res
         mouse_tracking: false,
         tooltip: HWND::default(),
         tooltip_text: Vec::new(),
-        usage_popup: HWND::default(),
+        usage_popup: VisiblePopup::default(),
     });
     if was_empty {
         let state = &mut *state_pointer;
@@ -1148,6 +1160,35 @@ unsafe fn position_detached_widget(widget: HWND) -> io::Result<()> {
     .map_err(win_error)
 }
 
+/// 현재 표시에 사용할 창과 세션 복사본을 함께 만들어 갱신 판단에 사용합니다.
+/// 호출자는 유효한 소유 창과 위젯을 전달하고 반환된 창을 교체하거나 닫을 때 해제합니다.
+unsafe fn create_visible_popup(
+    instance: HINSTANCE,
+    owner: HWND,
+    widget: HWND,
+    view: &WidgetViewModel,
+    language: Language,
+) -> VisiblePopup {
+    let presentation = usage_popup_presentation(view, language);
+    match usage_popup::show(
+        instance,
+        owner,
+        widget,
+        &presentation,
+        theme::system_uses_light_theme(),
+        matches!(language, Language::Arabic),
+    ) {
+        Ok(hwnd) => VisiblePopup {
+            hwnd,
+            sessions: view.sessions.clone(),
+        },
+        Err(error) => {
+            log_popup_render_error("usage_details", "create", &error);
+            VisiblePopup::default()
+        }
+    }
+}
+
 unsafe fn handle_tooltip_notification(
     state_pointer: *mut NativeState<'_>,
     lparam: LPARAM,
@@ -1163,46 +1204,38 @@ unsafe fn handle_tooltip_notification(
         .position(|widget| widget.tooltip == header.hwndFrom)?;
     match header.code {
         TTN_SHOW => {
+            let widget = state.widgets[index].hwnd;
+            let (instance, owner, language) = (
+                state.instance,
+                state.owner,
+                state.settings.resolved_language,
+            );
             let previous = std::mem::take(&mut state.widgets[index].usage_popup);
-            usage_popup::destroy(previous);
+            usage_popup::destroy(previous.hwnd);
             let mode = system_popup_render_mode();
             let custom = if matches!(mode, PopupRenderMode::Custom) {
-                let snapshot = state.backend.snapshot();
-                let language = state.settings.resolved_language;
-                let presentation = usage_popup_presentation(&snapshot, language);
-                let widget = state.widgets[index].hwnd;
-                let rtl = matches!(language, crate::Language::Arabic);
-                match usage_popup::show(
-                    state.instance,
-                    state.owner,
-                    widget,
-                    &presentation,
-                    theme::system_uses_light_theme(),
-                    rtl,
-                ) {
-                    Ok(hwnd) => Some(hwnd),
-                    Err(error) => {
-                        log_popup_render_error("usage_details", "create", &error);
-                        None
-                    }
-                }
+                let snapshot = (*state_pointer).backend.snapshot();
+                create_visible_popup(instance, owner, widget, &snapshot, language)
             } else {
-                None
+                VisiblePopup::default()
             };
-            match tooltip_show_decision(mode, custom.is_some()) {
+            match tooltip_show_decision(mode, custom.hwnd != HWND::default()) {
                 TooltipShowDecision::ShowCustomAndParkNative => {
                     if let Err(error) = park_native_tooltip(header.hwndFrom) {
                         log_popup_render_error("usage_details", "park_native", &error);
-                        usage_popup::destroy(custom.unwrap_or_default());
+                        usage_popup::destroy(custom.hwnd);
                         return Some(LRESULT(0));
                     }
-                    state.widgets[index].usage_popup = custom.unwrap_or_default();
+                    let Some(slot) = widget_slot(state_pointer, widget) else {
+                        usage_popup::destroy(custom.hwnd);
+                        return Some(LRESULT(0));
+                    };
+                    let old = std::mem::replace(&mut (*slot).usage_popup, custom);
+                    usage_popup::destroy(old.hwnd);
                     Some(LRESULT(1))
                 }
                 TooltipShowDecision::ShowNative => {
-                    if let Some(hwnd) = custom {
-                        usage_popup::destroy(hwnd);
-                    }
+                    usage_popup::destroy(custom.hwnd);
                     Some(LRESULT(0))
                 }
             }
@@ -1210,7 +1243,7 @@ unsafe fn handle_tooltip_notification(
         TTN_POP => {
             if should_hide_custom_popup_on_native_pop(state.widgets[index].mouse_tracking) {
                 let popup = std::mem::take(&mut state.widgets[index].usage_popup);
-                usage_popup::destroy(popup);
+                usage_popup::destroy(popup.hwnd);
             }
             Some(LRESULT(0))
         }
@@ -1238,7 +1271,7 @@ unsafe fn park_native_tooltip(tooltip: HWND) -> io::Result<()> {
 unsafe fn hide_all_usage_popups(state_pointer: *mut NativeState<'_>) {
     for widget in &mut (*state_pointer).widgets {
         let popup = std::mem::take(&mut widget.usage_popup);
-        usage_popup::destroy(popup);
+        usage_popup::destroy(popup.hwnd);
     }
 }
 
@@ -1346,37 +1379,74 @@ unsafe fn create_tooltip(state_pointer: *mut NativeState<'_>, widget: HWND) -> i
 }
 
 unsafe fn update_tooltips(state_pointer: *mut NativeState<'_>) {
-    let tooltip_text: Vec<u16> = (*state_pointer)
-        .backend
-        .snapshot()
+    let state = &*state_pointer;
+    let snapshot = state.backend.snapshot();
+    let tooltip_text: Vec<u16> = snapshot
         .taskbar_tooltip
         .encode_utf16()
         .chain(Some(0))
         .collect();
-    let state = &mut *state_pointer;
-    for widget in &mut state.widgets {
-        if !tooltip_text_needs_update(&widget.tooltip_text, &tooltip_text) {
+    let (owner, instance, language) = (
+        state.owner,
+        state.instance,
+        state.settings.resolved_language,
+    );
+    // SendMessageW가 TTN_SHOW 또는 TTN_POP을 동기적으로 호출할 수 있어 핸들만 유지합니다.
+    let changed: Vec<_> = state
+        .widgets
+        .iter()
+        .filter(|widget| {
+            tooltip_text_needs_update(&widget.tooltip_text, &tooltip_text)
+                || widget.usage_popup.needs_refresh(&snapshot)
+        })
+        .map(|widget| widget.hwnd)
+        .collect();
+    for hwnd in changed {
+        let Some(slot) = widget_slot(state_pointer, hwnd) else {
             continue;
-        }
-        widget.tooltip_text = tooltip_text.clone();
-        if widget.tooltip == HWND::default() {
-            continue;
-        }
-        let tool = TTTOOLINFOW {
-            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-            uFlags: TTF_IDISHWND | TTF_SUBCLASS,
-            hwnd: state.owner,
-            uId: widget.hwnd.0 as usize,
-            hinst: state.instance,
-            lpszText: PWSTR(widget.tooltip_text.as_mut_ptr()),
-            ..Default::default()
         };
-        let _ = SendMessageW(
-            widget.tooltip,
-            TTM_UPDATETIPTEXTW,
-            Some(WPARAM(0)),
-            Some(LPARAM((&tool as *const TTTOOLINFOW) as isize)),
-        );
+        let tooltip = (*slot).tooltip;
+        if tooltip_text_needs_update(&(*slot).tooltip_text, &tooltip_text) {
+            (*slot).tooltip_text.clone_from(&tooltip_text);
+            if tooltip != HWND::default() {
+                let tool = TTTOOLINFOW {
+                    cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                    uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                    hwnd: owner,
+                    uId: hwnd.0 as usize,
+                    hinst: instance,
+                    lpszText: PWSTR((*slot).tooltip_text.as_mut_ptr()),
+                    ..Default::default()
+                };
+                let _ = SendMessageW(
+                    tooltip,
+                    TTM_UPDATETIPTEXTW,
+                    Some(WPARAM(0)),
+                    Some(LPARAM((&tool as *const TTTOOLINFOW) as isize)),
+                );
+            }
+        }
+        let Some(slot) = widget_slot(state_pointer, hwnd) else {
+            continue;
+        };
+        if !(*slot).usage_popup.needs_refresh(&snapshot) {
+            continue;
+        }
+        let previous = (*slot).usage_popup.hwnd;
+        let next = if matches!(system_popup_render_mode(), PopupRenderMode::Custom) {
+            create_visible_popup(instance, owner, hwnd, &snapshot, language)
+        } else {
+            VisiblePopup::default()
+        };
+        // 생성 도중 포인터가 나갔거나 새 표시 요청으로 교체됐다면 그 상태를 존중합니다.
+        if let Some(slot) =
+            widget_slot(state_pointer, hwnd).filter(|&slot| (*slot).usage_popup.hwnd == previous)
+        {
+            (*slot).usage_popup = next;
+            usage_popup::destroy(previous);
+        } else {
+            usage_popup::destroy(next.hwnd);
+        }
     }
 }
 
@@ -1827,6 +1897,7 @@ struct TaskbarPalette {
     material: u32,
     label: u32,
     percent: u32,
+    session: u32,
     track: u32,
 }
 
@@ -1836,6 +1907,7 @@ const fn taskbar_palette(light: bool) -> TaskbarPalette {
             material: 0x00f3_f3f3,
             label: 0x0020_2020,
             percent: 0x0010_1010,
+            session: 0x00a8_5100,
             track: 0x00c7_c7c7,
         }
     } else {
@@ -1843,6 +1915,7 @@ const fn taskbar_palette(light: bool) -> TaskbarPalette {
             material: 0x0028_2828,
             label: 0x00ed_eded,
             percent: 0x00f5_f5f5,
+            session: 0x00ff_d69b,
             track: 0x0042_4242,
         }
     }
@@ -1917,7 +1990,7 @@ unsafe fn paint_compact_taskbar_content(
         let _ = DeleteObject(HGDIOBJ(brush.0));
     }
 
-    let label_rects = [layout.label, layout.secondary_label];
+    let mut label_rects = [layout.label, layout.secondary_label];
     let percent_rects = [Some(layout.percent), layout.secondary_percent];
     let progress_rects = [Some(layout.progress), layout.secondary_progress];
     let text_size = taskbar_text_size(height, dpi, rows[1].is_some());
@@ -1928,6 +2001,35 @@ unsafe fn paint_compact_taskbar_content(
     };
     let primary_font = create_taskbar_font(dpi, text_size, FW_MEDIUM.0 as i32);
     let secondary_font = create_taskbar_font(dpi, text_size, FW_NORMAL.0 as i32);
+    if let Some(badge) = view
+        .sessions
+        .as_ref()
+        .and_then(|panel| panel.badge.as_deref())
+        .filter(|_| layout.label.is_some())
+    {
+        // SAFETY: 메모리 DC와 글꼴은 이번 그리기 동안 유효하고 측정 직후 원래 글꼴로 복원합니다.
+        let old_font = SelectObject(dc, primary_font);
+        let label_width = rows[0].map_or(0, |row| taskbar_text_width(dc, &row.label));
+        let badge_width = taskbar_text_width(dc, badge);
+        SelectObject(dc, old_font);
+        if let Some((period, count)) =
+            layout.session_badge_rects(dpi, rtl, label_width, badge_width)
+        {
+            label_rects[0] = Some(period);
+            let mut format = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
+            if rtl {
+                format |= DT_RTLREADING;
+            }
+            paint_taskbar_text(
+                dc,
+                positioned(count),
+                badge,
+                primary_font,
+                format,
+                COLORREF(palette.session),
+            );
+        }
+    }
     for (index, ((row, label_rect), percent_rect)) in rows
         .into_iter()
         .zip(label_rects)
@@ -2052,6 +2154,17 @@ unsafe fn create_taskbar_font(dpi: u32, size: i32, weight: i32) -> HGDIOBJ {
         w!("Segoe UI Variable"),
     );
     HGDIOBJ(font.0)
+}
+
+/// 현재 선택된 글꼴로 한 줄 너비를 그리지 않고 측정합니다. 측정 실패 시 배지를 생략합니다.
+unsafe fn taskbar_text_width(dc: HDC, text: &str) -> i32 {
+    let mut rect = RECT::default();
+    let mut text: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: 호출자가 유효한 글꼴을 선택한 DC를 제공하며 버퍼와 사각형은 호출 동안 유지됩니다.
+    if DrawTextW(dc, &mut text, &mut rect, DT_SINGLELINE | DT_CALCRECT) == 0 {
+        return -1;
+    }
+    rect.right - rect.left
 }
 
 unsafe fn paint_taskbar_text(
@@ -2867,6 +2980,83 @@ mod tests {
         assert_ne!(light.material, dark.material);
         assert!(light.label < light.material);
         assert!(dark.label > dark.material);
+    }
+
+    #[test]
+    fn visible_popup_refreshes_on_session_change_or_disable_only() {
+        let mut view = crate::windows::popup::tests::ready_view();
+        let panel = crate::SessionPanel {
+            heading: "Test".into(),
+            more: String::new(),
+            badge: Some("2 active".into()),
+            lines: Vec::new(),
+        };
+        view.sessions = Some(std::sync::Arc::new(panel.clone()));
+        assert!(!super::VisiblePopup::default().needs_refresh(&view));
+        // 핸들 비교만 하며 테스트의 가짜 핸들을 Win32에 넘기지 않습니다.
+        let visible = super::VisiblePopup {
+            hwnd: HWND(std::ptr::dangling_mut()),
+            sessions: Some(std::sync::Arc::new(panel)),
+        };
+        view.last_success = "1s ago".into();
+        assert!(!visible.needs_refresh(&view));
+        std::sync::Arc::make_mut(view.sessions.as_mut().unwrap()).badge = None;
+        assert!(visible.needs_refresh(&view));
+        view.sessions = None;
+        assert!(visible.needs_refresh(&view));
+    }
+
+    #[test]
+    fn session_count_changes_only_a_full_width_first_row_with_real_fonts() {
+        use windows::Win32::Graphics::Gdi::GetPixel;
+
+        for (width, dpi, light) in [(208, 96, true), (208, 144, false), (110, 96, true)] {
+            let name = format!("widget-session-{width}-{dpi}");
+            let width = super::logical_to_physical(width, dpi);
+            let height = super::logical_to_physical(48, dpi);
+            let layout = super::TaskbarLayout::for_size(width, height, dpi);
+            let mut view = crate::windows::popup::tests::ready_view();
+            view.primary.as_mut().unwrap().label = "5시간".into();
+            view.secondary.as_mut().unwrap().label = "7일".into();
+            crate::windows::test_render::surface(&name, width, height, |dc| {
+                // SAFETY: 테스트 비트맵의 유효한 DC와 내부 좌표만 사용합니다.
+                let draw = |view: &super::WidgetViewModel| unsafe {
+                    super::paint_compact_taskbar_content(
+                        dc,
+                        super::native_rect(layout.window),
+                        dpi,
+                        view,
+                        taskbar_palette(light),
+                        false,
+                    );
+                    let mut pixels = Vec::new();
+                    for y in 0..height {
+                        for x in 0..width {
+                            pixels.push(GetPixel(dc, x, y));
+                        }
+                    }
+                    pixels
+                };
+                let before = draw(&view);
+                view.sessions = Some(std::sync::Arc::new(crate::SessionPanel {
+                    heading: String::new(),
+                    more: String::new(),
+                    badge: Some("진행 2".into()),
+                    lines: Vec::new(),
+                }));
+                let after = draw(&view);
+                assert_eq!(before != after, layout.label.is_some());
+                for (index, (a, b)) in before.iter().zip(&after).enumerate() {
+                    if a != b {
+                        let x = index as i32 % width;
+                        let y = index as i32 / width;
+                        assert!(
+                            super::Rect::new(x, y, x + 1, y + 1).is_inside(layout.label.unwrap())
+                        );
+                    }
+                }
+            });
+        }
     }
 
     #[test]

@@ -2057,6 +2057,265 @@ pub(crate) fn localized_daily_token_usage_label(language: Language) -> &'static 
     }
 }
 
+/// 세션 및 툴팁 설정 메뉴의 항목입니다.
+#[derive(Clone, Copy)]
+pub(crate) enum SessionMenuLabel {
+    Sessions,
+    Monitor,
+    Names,
+    Recent,
+    LatestFirst,
+    MaxRows,
+    Projects,
+    Group,
+    Flat,
+    Hide,
+    Tooltip,
+    Limits,
+    Pace,
+    Graph,
+    LimitDetails,
+    PaceDetails,
+    GraphDetails,
+    FiveHours,
+    SevenDays,
+    ResetTime,
+    Speed,
+    Forecast,
+    Basis,
+    Week,
+    Fortnight,
+    TokenTotal,
+    Dates,
+}
+
+/// 세션 메뉴는 한국어와 영어를 지원하며 다른 언어에서는 영어로 표시합니다.
+pub(crate) fn session_menu_label(key: SessionMenuLabel, language: Language) -> &'static str {
+    use SessionMenuLabel::*;
+    let (ko, en) = match key {
+        Sessions => ("세션", "Sessions"),
+        Monitor => (
+            "세션 표시 (로컬 Codex DB 읽기 전용)",
+            "Monitor sessions (read-only local Codex DB)",
+        ),
+        Names => (
+            "세션 및 프로젝트 이름 표시",
+            "Show session and project names",
+        ),
+        Recent => ("최근 종료 세션 포함", "Include recently ended sessions"),
+        LatestFirst => (
+            "진행 상태와 관계없이 최신순",
+            "Newest first regardless of status",
+        ),
+        MaxRows => ("최대 표시 수", "Maximum sessions"),
+        Projects => ("프로젝트 표시", "Project display"),
+        Group => ("같은 프로젝트 자동 묶기", "Group by project automatically"),
+        Flat => ("세션마다 프로젝트명 표시", "Show project on each row"),
+        Hide => ("프로젝트명 숨김", "Hide project names"),
+        Tooltip => ("툴팁 표시 항목", "Tooltip sections"),
+        Limits => ("한도", "Usage limits"),
+        Pace => ("소비 속도와 예측", "Pace and forecast"),
+        Graph => ("토큰 사용량 그래프", "Token usage chart"),
+        LimitDetails => ("한도 세부 설정", "Limit details"),
+        PaceDetails => ("소비 속도·예측 세부 설정", "Pace and forecast details"),
+        GraphDetails => ("그래프 세부 설정", "Chart details"),
+        FiveHours => ("5시간", "5 hours"),
+        SevenDays => ("7일", "7 days"),
+        ResetTime => ("초기화 시각", "Reset time"),
+        Speed => ("소비 속도", "Spending pace"),
+        Forecast => ("예측", "Forecast"),
+        Basis => ("계산 기준", "Calculation basis"),
+        Week => ("최근 7일", "Last 7 days"),
+        Fortnight => ("최근 14일", "Last 14 days"),
+        TokenTotal => ("토큰 합계", "Token total"),
+        Dates => ("날짜", "Dates"),
+    };
+    if language == Language::Korean {
+        ko
+    } else {
+        en
+    }
+}
+
+/// 그래프의 표시 기간에 사용한 총 토큰 수를 천 단위로 구분해 표시합니다.
+pub(crate) fn localized_token_sum(language: Language, total: u64) -> String {
+    let mut digits = total.to_string();
+    let length = digits.len();
+    for offset in (3..length).step_by(3) {
+        digits.insert(length - offset, ',');
+    }
+    match (language, total) {
+        (Language::Korean, _) => format!("{digits} 토큰"),
+        (_, 1) => "1 token".to_owned(),
+        _ => format!("{digits} tokens"),
+    }
+}
+
+/// 확인되지 않은 상태는 최근 활동 여부만 알리고 진행으로 단정하지 않습니다.
+pub(crate) fn session_kind(
+    kind: crate::SessionKind,
+    language: Language,
+    fresh: bool,
+) -> &'static str {
+    use crate::SessionKind::*;
+    let (ko, en) = match kind {
+        Running => ("진행 중", "In progress"),
+        Checking if fresh => ("최근 활동", "Updated"),
+        Checking => ("상태 미확인", "Unknown"),
+        Completed => ("완료", "Completed"),
+        Failed => ("실패", "Failed"),
+        Interrupted => ("중단", "Interrupted"),
+    };
+    if language == Language::Korean {
+        ko
+    } else {
+        en
+    }
+}
+
+/// 초 단위 경과 시간은 상태를 확정할 수 없는 행에만 사용합니다.
+pub(crate) fn session_elapsed(language: Language, seconds: i64, precise: bool) -> String {
+    let ko = language == Language::Korean;
+    match seconds {
+        5..=59 if precise && ko => format!("{seconds}초 전"),
+        5..=59 if precise => format!("{seconds}s ago"),
+        ..=59 if ko => "방금".into(),
+        ..=59 => "Just now".into(),
+        _ if ko => format!("{}분 전", seconds / 60),
+        _ => format!("{}m ago", seconds / 60),
+    }
+}
+
+/// 표시할 세션 수는 생략 문구와 분리해 두 열로 배치합니다.
+pub(crate) fn sessions_heading(language: Language, total: usize) -> String {
+    match (language, total) {
+        (Language::Korean, 0) => "표시할 세션 없음".into(),
+        (Language::Korean, _) => format!("이 PC의 세션 {total}개"),
+        (_, 0) => "No sessions to show".into(),
+        _ => format!("Local sessions · {total}"),
+    }
+}
+
+pub(crate) fn sessions_more(language: Language, more: usize) -> String {
+    match (language, more) {
+        (_, 0) => String::new(),
+        (Language::Korean, _) => format!("{more}개 더 있음"),
+        _ => format!("{more} more"),
+    }
+}
+
+pub(crate) fn session_group(language: Language, name: &str, count: usize) -> String {
+    match language {
+        Language::Korean => format!("{name} {count}개"),
+        _ => format!("{name} ({count})"),
+    }
+}
+
+pub(crate) fn session_graph_title(language: Language, days: usize) -> String {
+    match language {
+        Language::Korean => format!("최근 {days}일 토큰 사용량"),
+        Language::English => format!("Token usage · {days} days"),
+        _ => localized_daily_token_usage_label(language).into(),
+    }
+}
+
+pub(crate) fn session_pace_title(language: Language, speed: bool, forecast: bool) -> String {
+    match (language, speed, forecast) {
+        (Language::Korean, true, true) => "7일 한도 소비 속도·예측",
+        (Language::Korean, true, _) => "7일 한도 소비 속도",
+        (Language::Korean, _, _) => "7일 한도 예측",
+        (Language::English, true, true) => "7-day pace and forecast",
+        (Language::English, true, _) => "7-day pace",
+        (Language::English, _, _) => "7-day forecast",
+        _ => localized_text(LocalizationKey::MenuUsageForecast, language),
+    }
+    .to_owned()
+}
+
+/// 주간 창이 없는 계정은 소비 속도 계산 기간을 임의로 표시하지 않습니다.
+pub(crate) fn session_pace_fallback_title(language: Language) -> &'static str {
+    match language {
+        Language::Korean => "한도 소비 속도",
+        Language::English => "Usage pace",
+        _ => localized_text(LocalizationKey::MenuUsageForecast, language),
+    }
+}
+
+pub(crate) fn popup_reset(language: Language, label: &str, value: &str) -> String {
+    match language {
+        Language::Korean => format!("{value} 초기화"),
+        _ => format!("{label}: {value}"),
+    }
+}
+
+/// 주간 소비 속도 카드용 관측 근거와 시간당 사용량, 초기화 시점 예측을 독립적으로 만듭니다.
+pub(crate) fn compact_pace_text(
+    language: Language,
+    duration: &str,
+    rate: &str,
+    remaining: &str,
+    fast: bool,
+) -> Option<(String, String, String)> {
+    match language {
+        Language::Korean => Some((
+            format!("최근 {duration} 기준"),
+            format!("시간당 {rate}% 사용"),
+            if fast {
+                "초기화 전 소진 예상".to_owned()
+            } else {
+                format!("초기화 시 {remaining}% 남을 전망")
+            },
+        )),
+        Language::English => Some((
+            format!("Last {duration}"),
+            format!("{rate}% used per hour"),
+            if fast {
+                "May run out before reset".to_owned()
+            } else {
+                format!("{remaining}% left at reset")
+            },
+        )),
+        _ => None,
+    }
+}
+
+/// 좁은 팝업의 한도 제목입니다. 다른 언어의 기존 번역은 유지합니다.
+pub(crate) fn popup_limit_title(language: Language, remaining: bool, fallback: &str) -> &str {
+    match (language, remaining) {
+        (Language::Korean, true) => "남은 한도",
+        (Language::Korean, false) => "사용한 한도",
+        _ => fallback,
+    }
+}
+
+/// 상태가 누락되거나 수집 준비 중일 때 0개로 잘못 표시하지 않습니다.
+pub(crate) fn sessions_unavailable(language: Language, loading: bool) -> &'static str {
+    match (language, loading) {
+        (Language::Korean, true) => "세션 확인 중…",
+        (Language::Korean, false) => "세션 상태 확인 불가",
+        (_, true) => "Checking sessions…",
+        (_, false) => "Session status unavailable",
+    }
+}
+
+/// 작업 표시줄의 진행 중 세션 수입니다.
+pub(crate) fn session_badge(language: Language, active: usize) -> String {
+    if language == Language::Korean {
+        format!("진행 {active}")
+    } else {
+        format!("{active} active")
+    }
+}
+
+/// 이름을 읽지 않거나 표시 가능한 이름이 없는 세션에 목록 번호를 붙입니다.
+pub(crate) fn anonymous_session(language: Language, index: usize) -> String {
+    if language == Language::Korean {
+        format!("세션 {index}")
+    } else {
+        format!("Session {index}")
+    }
+}
+
 /// 일별 사용량 차트에서 월과 일만 사용하는 짧은 날짜를 만듭니다.
 #[cfg(windows)]
 pub(crate) fn localized_daily_date_label(start_date: &str, language: Language) -> String {
@@ -2106,6 +2365,21 @@ mod tests {
         localized_daily_token_usage_label, localized_daily_usage_label,
         localized_refresh_interval_choice_text, localized_text, Language, LocalizationKey,
     };
+
+    #[test]
+    fn token_totals_group_digits_and_preserve_large_counts() {
+        use super::localized_token_sum;
+        assert_eq!(
+            localized_token_sum(Language::Korean, 162_000),
+            "162,000 토큰"
+        );
+        assert_eq!(localized_token_sum(Language::English, 1), "1 token");
+        assert_eq!(localized_token_sum(Language::English, 0), "0 tokens");
+        assert_eq!(
+            localized_token_sum(Language::English, u64::MAX),
+            "18,446,744,073,709,551,615 tokens"
+        );
+    }
 
     #[test]
     fn every_key_has_a_nonempty_translation() {

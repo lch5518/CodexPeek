@@ -2,7 +2,7 @@ use std::{
     sync::mpsc,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -20,9 +20,12 @@ use crate::{
 };
 
 use super::{
-    locator::locate_cli,
+    locator::{locate_cli, RecentCli},
     process::{ChildTransport, FrameReadError, ProcessGuard},
 };
+
+mod turns;
+pub(crate) use turns::{valid_uuid as valid_thread_id, TurnStamp, MAX_THREADS};
 
 const CLIENT_NAME: &str = "codex_usage_monitor";
 const CLIENT_TITLE: &str = "Codex Usage Monitor";
@@ -105,9 +108,17 @@ pub trait UsageProvider: Send + Sync {
 /// 로컬 Codex app-server RPC를 이용하는 사용량 제공자입니다.
 ///
 /// 제공자는 호출마다 단명 프로세스를 사용하며, 전체 호출은 30초 안에 끝나야 합니다.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AppServerUsageProvider {
-    in_flight: Arc<AtomicBool>,
+    in_flight: Arc<FlightGate>,
+    recent_cli: Arc<Mutex<Option<RecentCli>>>,
+}
+
+impl std::fmt::Debug for AppServerUsageProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppServerUsageProvider")
+            .finish_non_exhaustive()
+    }
 }
 
 impl AppServerUsageProvider {
@@ -117,7 +128,8 @@ impl AppServerUsageProvider {
     /// 반환된 제공자는 clone 간에도 공유되는 single-flight 제한으로 동시 RPC를 하나만 허용합니다.
     pub fn new() -> Self {
         Self {
-            in_flight: Arc::new(AtomicBool::new(false)),
+            in_flight: Arc::default(),
+            recent_cli: Arc::default(),
         }
     }
 }
@@ -147,6 +159,7 @@ impl ProfileAccountProvider for AppServerUsageProvider {
     ) -> Result<CodexUsage, UsageError> {
         self.run_profile_operation(
             profile,
+            Operation::Profile,
             PROVIDER_TIMEOUT,
             cancellation,
             move |transport, deadline| {
@@ -163,6 +176,7 @@ impl ProfileAccountProvider for AppServerUsageProvider {
     ) -> Result<bool, UsageError> {
         self.run_profile_operation(
             profile,
+            Operation::Profile,
             LOGIN_TIMEOUT,
             cancellation,
             move |transport, deadline| {
@@ -176,7 +190,13 @@ impl ProfileAccountProvider for AppServerUsageProvider {
         profile: &ProfileExecutionContext,
         cancellation: OperationCancellation,
     ) -> Result<(), UsageError> {
-        self.run_profile_operation(profile, PROVIDER_TIMEOUT, cancellation, logout_until)
+        self.run_profile_operation(
+            profile,
+            Operation::Profile,
+            PROVIDER_TIMEOUT,
+            cancellation,
+            logout_until,
+        )
     }
 }
 
@@ -184,6 +204,7 @@ impl AppServerUsageProvider {
     fn run_profile_operation<R, F>(
         &self,
         profile: &ProfileExecutionContext,
+        priority: Operation,
         timeout: Duration,
         cancellation: OperationCancellation,
         operation: F,
@@ -192,17 +213,31 @@ impl AppServerUsageProvider {
         R: Send + 'static,
         F: FnOnce(&mut ProcessJsonlTransport, Instant) -> Result<R, UsageError> + Send + 'static,
     {
-        if self.in_flight.swap(true, Ordering::AcqRel) {
-            return Err(UsageError::RpcOverloaded);
-        }
-        let in_flight_reset = InFlightReset::new(Arc::clone(&self.in_flight));
-        if cancellation.is_cancelled() {
-            return Err(UsageError::RequestFailed);
-        }
-
         let deadline = Instant::now() + timeout;
-        let candidate = locate_cli(deadline)?;
-        if cancellation.is_cancelled() {
+        let in_flight_reset = self.in_flight.acquire(priority, deadline, &cancellation)?;
+        let cancelled = || {
+            cancellation.is_cancelled()
+                || (priority == Operation::LatestTurns && self.in_flight.profile_waiting())
+        };
+        // 일반 계정 요청은 항상 기존 탐색 순서를 따릅니다. 재조회만 직전 결과를 재사용합니다.
+        let cached = if priority == Operation::LatestTurns {
+            self.recent_cli
+                .lock()
+                .ok()
+                .and_then(|cli| cli.as_ref()?.unchanged(Instant::now()))
+        } else {
+            None
+        };
+        let candidate = if let Some(candidate) = cached {
+            candidate
+        } else {
+            let candidate = locate_cli(deadline)?;
+            if let Ok(mut recent) = self.recent_cli.lock() {
+                *recent = RecentCli::remember(&candidate, Instant::now());
+            }
+            candidate
+        };
+        if cancelled() {
             return Err(UsageError::RequestFailed);
         }
         let mut guard = ProcessGuard::start(candidate, deadline, profile)?;
@@ -218,7 +253,7 @@ impl AppServerUsageProvider {
         });
 
         let result = loop {
-            if cancellation.is_cancelled() {
+            if cancelled() {
                 guard.terminate_tree();
                 break Err(UsageError::RequestFailed);
             }
@@ -259,41 +294,94 @@ where
 
 #[cfg(test)]
 fn run_serialized_operation<F>(
-    in_flight: Arc<AtomicBool>,
+    in_flight: Arc<FlightGate>,
     deadline: Instant,
     operation: F,
 ) -> Result<CodexUsage, UsageError>
 where
     F: FnOnce() -> Result<CodexUsage, UsageError> + Send + 'static,
 {
-    if in_flight.swap(true, Ordering::AcqRel) {
-        return Err(UsageError::RpcOverloaded);
-    }
+    let reset = in_flight.acquire(
+        Operation::Profile,
+        deadline,
+        &OperationCancellation::default(),
+    )?;
     run_bounded_operation(deadline, move || {
-        let _reset = InFlightReset::new(in_flight);
+        let _reset = reset;
         operation()
     })
 }
 
-struct InFlightReset(Arc<InFlightResetInner>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operation {
+    Profile,
+    LatestTurns,
+}
 
-impl InFlightReset {
-    fn new(in_flight: Arc<AtomicBool>) -> Self {
-        Self(Arc::new(InFlightResetInner(in_flight)))
+#[derive(Debug, Default)]
+struct FlightState {
+    active: Option<Operation>,
+    profile_waiting: bool,
+}
+
+#[derive(Debug, Default)]
+struct FlightGate {
+    state: Mutex<FlightState>,
+    released: Condvar,
+}
+
+impl FlightGate {
+    /// 계정 요청 한 건만 진행 중인 세션 조회에 취소를 요청하고 종료를 기다립니다.
+    /// 그 외 경합은 즉시 거절하며 대기 시간도 호출의 전체 제한 시간에 포함합니다.
+    fn acquire(
+        self: &Arc<Self>,
+        operation: Operation,
+        deadline: Instant,
+        cancellation: &OperationCancellation,
+    ) -> Result<Arc<InFlightReset>, UsageError> {
+        let mut state = self.state.lock().map_err(|_| UsageError::RequestFailed)?;
+        if cancellation.is_cancelled() {
+            return Err(UsageError::RequestFailed);
+        }
+        if state.profile_waiting
+            || state.active == Some(Operation::Profile)
+            || (operation == Operation::LatestTurns && state.active.is_some())
+        {
+            return Err(UsageError::RpcOverloaded);
+        }
+        while state.active.is_some() {
+            state.profile_waiting = true;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            (state, _) = self
+                .released
+                .wait_timeout(state, remaining.min(CANCELLATION_POLL_INTERVAL))
+                .map_err(|_| UsageError::RequestFailed)?;
+            state.profile_waiting = false;
+            if cancellation.is_cancelled() {
+                return Err(UsageError::RequestFailed);
+            }
+            check_deadline(deadline)?;
+        }
+        state.active = Some(operation);
+        Ok(Arc::new(InFlightReset(Arc::clone(self))))
+    }
+
+    fn profile_waiting(&self) -> bool {
+        self.state
+            .lock()
+            .map_or(true, |state| state.profile_waiting)
     }
 }
 
-impl Clone for InFlightReset {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
+/// 작업 스레드와 자식 프로세스 관리자가 모두 종료했을 때 다음 RPC를 허용합니다.
+struct InFlightReset(Arc<FlightGate>);
 
-struct InFlightResetInner(Arc<AtomicBool>);
-
-impl Drop for InFlightResetInner {
+impl Drop for InFlightReset {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if let Ok(mut state) = self.0.state.lock() {
+            state.active = None;
+            self.0.released.notify_one();
+        }
     }
 }
 
@@ -1004,7 +1092,7 @@ impl JsonlTransport for DelayedRateLimitTransport {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::{atomic::AtomicBool, Arc},
+        sync::Arc,
         thread,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
@@ -1045,6 +1133,42 @@ mod tests {
         cancellation.cancel();
 
         assert!(observer.is_cancelled());
+    }
+
+    #[test]
+    fn profile_request_preempts_lookup_and_waits_for_both_owners_to_release() {
+        use super::{FlightGate, Operation, OperationCancellation};
+        let gate = Arc::new(FlightGate::default());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let token = OperationCancellation::default();
+        let owner = gate
+            .acquire(Operation::LatestTurns, deadline, &token)
+            .unwrap();
+        let worker = owner.clone();
+        thread::scope(|scope| {
+            let profile = scope.spawn(|| gate.acquire(Operation::Profile, deadline, &token));
+            while !gate.profile_waiting() {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            drop(owner);
+            assert!(gate.profile_waiting());
+            assert!(!token.is_cancelled());
+            assert!(matches!(
+                gate.acquire(Operation::LatestTurns, deadline, &token),
+                Err(UsageError::RpcOverloaded)
+            ));
+            drop(worker);
+            let _active = profile.join().unwrap().unwrap();
+            assert!(!gate.profile_waiting());
+            assert!(matches!(
+                gate.acquire(Operation::Profile, deadline, &token),
+                Err(UsageError::RpcOverloaded)
+            ));
+        });
+        assert!(gate
+            .acquire(Operation::LatestTurns, deadline, &token)
+            .is_ok());
     }
 
     #[test]
@@ -1359,7 +1483,7 @@ mod tests {
 
     #[test]
     fn serialized_bounded_operation_rejects_in_flight_work_and_resets_after_completion() {
-        let in_flight = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(super::FlightGate::default());
         let first = run_serialized_operation(
             in_flight.clone(),
             Instant::now() + Duration::from_millis(10),

@@ -2,6 +2,7 @@ mod app_server;
 pub(crate) mod locator;
 mod process;
 
+pub(crate) use app_server::{valid_thread_id, TurnStamp, MAX_THREADS};
 pub use app_server::{
     AppServerUsageProvider, LoginPageOpener, OperationCancellation, ProfileAccountProvider,
     UsageProvider,

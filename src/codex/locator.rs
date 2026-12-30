@@ -53,6 +53,35 @@ pub(crate) struct CliCandidate {
     pub(crate) kind: CandidateKind,
 }
 
+/// 이미 버전 확인을 통과한 절대 경로만 짧게 기억해 세션 보완 시 CLI 탐색을 중복하지 않습니다.
+pub(super) struct RecentCli {
+    candidate: CliCandidate,
+    verified: Instant,
+    modified: std::time::SystemTime,
+}
+
+impl RecentCli {
+    pub(super) fn remember(candidate: &CliCandidate, now: Instant) -> Option<Self> {
+        if !candidate.path.is_absolute() {
+            return None;
+        }
+        Some(Self {
+            candidate: candidate.clone(),
+            verified: now,
+            modified: candidate.path.metadata().ok()?.modified().ok()?,
+        })
+    }
+
+    pub(super) fn unchanged(&self, now: Instant) -> Option<CliCandidate> {
+        if now.duration_since(self.verified) >= Duration::from_secs(300)
+            || self.candidate.path.metadata().ok()?.modified().ok()? != self.modified
+        {
+            return None;
+        }
+        Some(self.candidate.clone())
+    }
+}
+
 pub(crate) fn locate_cli(deadline: Instant) -> Result<CliCandidate, UsageError> {
     let mut candidates = gather_candidates(deadline)?;
     candidates.sort_by_key(|candidate| candidate_priority(candidate.kind));
@@ -244,5 +273,22 @@ mod tests {
             CandidateKind::from_path(&PathBuf::from("C:/bin&unsafe/codex.cmd")),
             None
         );
+    }
+
+    #[test]
+    fn cached_cli_requires_an_unchanged_absolute_path_and_expires() {
+        use super::{CliCandidate, Duration, Instant, RecentCli};
+        let now = Instant::now();
+        let mut candidate = CliCandidate {
+            path: "codex.exe".into(),
+            kind: CandidateKind::NativeExe,
+        };
+        assert!(RecentCli::remember(&candidate, now).is_none());
+        candidate.path = std::env::current_exe().unwrap();
+        let mut recent = RecentCli::remember(&candidate, now).unwrap();
+        assert!(recent.unchanged(now).is_some());
+        assert!(recent.unchanged(now + Duration::from_secs(300)).is_none());
+        recent.modified = std::time::SystemTime::UNIX_EPOCH;
+        assert!(recent.unchanged(now).is_none());
     }
 }

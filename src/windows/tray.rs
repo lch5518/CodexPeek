@@ -6,7 +6,11 @@ mod platform;
 #[cfg(windows)]
 pub(crate) use platform::{AsyncTrayIcon, TrayIcon, TRAY_CALLBACK};
 
-use crate::{Language, LanguagePreference, StartupView, TaskbarDisplayMode};
+use crate::{
+    localization::{session_menu_label, SessionMenuLabel},
+    Language, LanguagePreference, ProjectDisplay, SessionOptions, StartupView, TaskbarDisplayMode,
+    TooltipOptions,
+};
 
 use super::{
     menu_action, UiAction, UiSettings, MENU_AUTH_REFRESH, MENU_AUTOSTART, MENU_AUTO_AUTH_REFRESH,
@@ -223,6 +227,7 @@ pub fn tray_menu_model(settings: &UiSettings) -> TrayMenuModel {
         crate::localized_text(crate::LocalizationKey::MenuUsageForecast, language),
         forecast_entries,
     );
+    append_display_options(settings, &mut settings_entries, &mut actions);
     settings_entries.push(TrayMenuEntry::Separator);
     push_command(
         &mut settings_entries,
@@ -298,6 +303,168 @@ pub fn tray_menu_model(settings: &UiSettings) -> TrayMenuModel {
     );
     collect_static_actions(&entries, &mut actions);
     TrayMenuModel { entries, actions }
+}
+
+/// 메뉴를 열 때 선택한 값으로 다음 설정을 고정합니다. 프로필 명령과 겹치지 않는
+/// 1100번대 ID만 이 팝업 안에서 사용합니다.
+fn append_display_options(
+    settings: &UiSettings,
+    entries: &mut Vec<TrayMenuEntry>,
+    actions: &mut Vec<(u16, UiAction)>,
+) {
+    use SessionMenuLabel as Label;
+    let label = |key| session_menu_label(key, settings.resolved_language);
+    let current = settings.sessions;
+    let mut sessions = Vec::new();
+    let mut session_option = |menu: &mut Vec<TrayMenuEntry>, id, title: &str, checked, next| {
+        push_command(menu, id, title, checked);
+        actions.push((id, UiAction::SetSessionOptions(next)));
+    };
+    session_option(
+        &mut sessions,
+        1100,
+        label(Label::Monitor),
+        current.enabled,
+        SessionOptions {
+            enabled: !current.enabled,
+            ..current
+        },
+    );
+    if current.enabled {
+        sessions.push(TrayMenuEntry::Separator);
+        session_option(
+            &mut sessions,
+            1101,
+            label(Label::Names),
+            current.names,
+            SessionOptions {
+                names: !current.names,
+                ..current
+            },
+        );
+        if current.names {
+            let mut display = Vec::new();
+            for (id, key, projects) in [
+                (1120, Label::Group, ProjectDisplay::Auto),
+                (1121, Label::Flat, ProjectDisplay::Flat),
+                (1122, Label::Hide, ProjectDisplay::Hidden),
+            ] {
+                session_option(
+                    &mut display,
+                    id,
+                    label(key),
+                    current.projects == projects,
+                    SessionOptions {
+                        projects,
+                        ..current
+                    },
+                );
+            }
+            push_submenu(&mut sessions, label(Label::Projects), display);
+        }
+        let mut sizes = Vec::new();
+        for max_rows in 2..=5 {
+            session_option(
+                &mut sizes,
+                1100 + u16::from(max_rows),
+                &max_rows.to_string(),
+                current.max_rows == max_rows,
+                SessionOptions {
+                    max_rows,
+                    ..current
+                },
+            );
+        }
+        push_submenu(&mut sessions, label(Label::MaxRows), sizes);
+        session_option(
+            &mut sessions,
+            1106,
+            label(Label::Recent),
+            current.recent,
+            SessionOptions {
+                recent: !current.recent,
+                ..current
+            },
+        );
+        session_option(
+            &mut sessions,
+            1107,
+            label(Label::LatestFirst),
+            current.latest_first,
+            SessionOptions {
+                latest_first: !current.latest_first,
+                ..current
+            },
+        );
+    }
+    push_submenu(entries, label(Label::Sessions), sessions);
+
+    let tooltip = tooltip_options_menu(settings, actions);
+    push_submenu(entries, label(Label::Tooltip), tooltip);
+}
+
+/// 사용 중인 영역 아래에만 세부 설정을 표시하고 마지막 기간이나 지표의 해제를 막습니다.
+fn tooltip_options_menu(
+    settings: &UiSettings,
+    actions: &mut Vec<(u16, UiAction)>,
+) -> Vec<TrayMenuEntry> {
+    use SessionMenuLabel as Label;
+    let label = |key| session_menu_label(key, settings.resolved_language);
+    let options = settings.tooltip;
+    let mut toggle =
+        |menu: &mut Vec<TrayMenuEntry>, id, key, field: fn(&mut TooltipOptions) -> &mut bool| {
+            let mut next = options;
+            let flag = field(&mut next);
+            push_command(menu, id, label(key), *flag);
+            *flag = !*flag;
+            if next != next.with_fallback(settings.sessions.enabled) {
+                next = options;
+            }
+            actions.push((id, UiAction::SetTooltipOptions(next)));
+        };
+    let mut menu = Vec::new();
+    toggle(&mut menu, 1110, Label::Limits, |o| &mut o.limits);
+    toggle(&mut menu, 1111, Label::Pace, |o| &mut o.pace);
+    toggle(&mut menu, 1112, Label::Graph, |o| &mut o.graph);
+    if options.limits || options.pace || options.graph {
+        menu.push(TrayMenuEntry::Separator);
+    }
+    if options.limits {
+        let mut limits = Vec::new();
+        toggle(&mut limits, 1130, Label::FiveHours, |o| &mut o.five_hours);
+        toggle(&mut limits, 1131, Label::SevenDays, |o| &mut o.seven_days);
+        toggle(&mut limits, 1132, Label::ResetTime, |o| &mut o.reset_time);
+        push_submenu(&mut menu, label(Label::LimitDetails), limits);
+    }
+    if options.pace {
+        let mut pace = Vec::new();
+        toggle(&mut pace, 1140, Label::Speed, |o| &mut o.speed);
+        toggle(&mut pace, 1141, Label::Forecast, |o| &mut o.forecast);
+        toggle(&mut pace, 1142, Label::Basis, |o| &mut o.basis);
+        push_submenu(&mut menu, label(Label::PaceDetails), pace);
+    }
+    if options.graph {
+        let mut details = Vec::new();
+        toggle(&mut details, 1152, Label::TokenTotal, |o| {
+            &mut o.token_total
+        });
+        toggle(&mut details, 1153, Label::Dates, |o| &mut o.dates);
+        let mut graph = Vec::new();
+        for (id, key, graph_week) in [(1150, Label::Week, true), (1151, Label::Fortnight, false)] {
+            push_command(&mut graph, id, label(key), options.graph_week == graph_week);
+            actions.push((
+                id,
+                UiAction::SetTooltipOptions(TooltipOptions {
+                    graph_week,
+                    ..options
+                }),
+            ));
+        }
+        graph.push(TrayMenuEntry::Separator);
+        graph.extend(details);
+        push_submenu(&mut menu, label(Label::GraphDetails), graph);
+    }
+    menu
 }
 
 fn profile_menu_label(label: &str, summary: &str) -> String {
@@ -503,6 +670,98 @@ mod tests {
     };
 
     #[test]
+    fn session_options_require_separate_opt_in_for_names_and_project_grouping() {
+        use super::{tray_menu_model, UiAction};
+        let mut settings = tray_settings(LanguagePreference::Korean, Language::Korean);
+        let initial = tray_menu_model(&settings);
+        let Some(UiAction::SetSessionOptions(enabled)) = initial.action(1100) else {
+            panic!("missing enable action");
+        };
+        assert!(enabled.enabled && !enabled.names);
+        assert_eq!(initial.action(1101), None);
+        settings.sessions = enabled;
+        let anonymous = tray_menu_model(&settings);
+        assert_eq!(anonymous.action(1120), None);
+        let Some(UiAction::SetSessionOptions(named)) = anonymous.action(1101) else {
+            panic!("missing name action");
+        };
+        assert!(named.names);
+        settings.sessions = named;
+        let named_menu = tray_menu_model(&settings);
+        for (id, projects) in [
+            (1120, crate::ProjectDisplay::Auto),
+            (1121, crate::ProjectDisplay::Flat),
+            (1122, crate::ProjectDisplay::Hidden),
+        ] {
+            assert_eq!(
+                named_menu.action(id),
+                Some(UiAction::SetSessionOptions(crate::SessionOptions {
+                    projects,
+                    ..named
+                }))
+            );
+        }
+        for max_rows in 2..=5 {
+            assert_eq!(
+                named_menu.action(1100 + u16::from(max_rows)),
+                Some(UiAction::SetSessionOptions(crate::SessionOptions {
+                    max_rows,
+                    ..named
+                }))
+            );
+        }
+        assert_eq!(
+            initial.action(1100),
+            Some(UiAction::SetSessionOptions(enabled))
+        );
+    }
+
+    #[test]
+    fn detail_choices_preserve_other_options_and_reject_empty_ranges() {
+        let mut settings = tray_settings(LanguagePreference::Korean, Language::Korean);
+        let choose = |settings: &mut UiSettings, id| {
+            let Some(super::UiAction::SetTooltipOptions(options)) =
+                super::tray_menu_model(settings).action(id)
+            else {
+                panic!("missing tooltip action {id}");
+            };
+            settings.tooltip = options;
+        };
+        for id in [1130, 1131, 1132, 1141, 1140, 1142, 1150, 1152, 1153] {
+            choose(&mut settings, id);
+        }
+        let options = settings.tooltip;
+        assert!(!options.five_hours && options.seven_days && !options.reset_time);
+        assert!(options.speed && !options.forecast && !options.basis);
+        assert!(options.graph_week && options.token_total && !options.dates);
+        choose(&mut settings, 1112);
+        assert_eq!(super::tray_menu_model(&settings).action(1150), None);
+        choose(&mut settings, 1112);
+        assert_eq!(settings.tooltip, options);
+        choose(&mut settings, 1151);
+        assert!(!settings.tooltip.graph_week);
+    }
+
+    #[test]
+    fn the_last_tooltip_section_stays_visible_unless_sessions_are_enabled() {
+        let mut settings = tray_settings(LanguagePreference::English, Language::English);
+        settings.tooltip.pace = false;
+        settings.tooltip.graph = false;
+        assert_eq!(
+            super::tray_menu_model(&settings).action(1110),
+            Some(super::UiAction::SetTooltipOptions(settings.tooltip))
+        );
+        settings.sessions.enabled = true;
+        assert_eq!(
+            super::tray_menu_model(&settings).action(1110),
+            Some(super::UiAction::SetTooltipOptions(crate::TooltipOptions {
+                limits: false,
+                ..settings.tooltip
+            }))
+        );
+    }
+
+    #[test]
     fn usage_mode_menu_describes_the_available_switch() {
         assert_eq!(
             usage_mode_menu_text(false, Language::Korean),
@@ -644,6 +903,8 @@ mod tests {
             update_status: UpdatePresentationStatus::Idle,
             show_remaining_percent: false,
             usage_forecast_enabled: true,
+            sessions: Default::default(),
+            tooltip: Default::default(),
             login_required: false,
             usage_profiles: vec![UsageProfileView {
                 account_email: None,

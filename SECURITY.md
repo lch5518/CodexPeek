@@ -32,9 +32,27 @@ GitHub 비공개 취약점 신고를 사용할 수 있으면 해당 기능을 �
   errors clear it and stale or failed polls hide it. Missing email does not block usage display.
 - Diagnostics inspect only whether `%USERPROFILE%\.codex\auth.json` and proxy-related
   environment variables exist; their contents and values are not read into diagnostics.
-- The UI consumes only the login kind, profile-manager email, and primary/secondary rate-limit window fields
-  needed for display. Settings are stored under `%APPDATA%\CodexPeek`; a bounded,
+- The usage UI consumes login kind, profile-manager email, daily token totals and primary/secondary
+  rate-limit fields. Settings are stored under `%APPDATA%\CodexPeek`. A bounded,
   rotating diagnostic log is stored at `%TEMP%\codex-peek.log`.
+- Optional session monitoring is disabled by default. A dedicated worker opens
+  `state_5.sqlite` and `thread_history_1.sqlite` under the inherited system Codex home
+  in read-only mode. It uses thread identifiers transiently to correlate status and timestamps.
+  To identify a reverted conversation's current rollout, the worker checks up to 112 trailing
+  characters of the indexed rollout path. It never opens that path or stores it in logs.
+  For a possible follow-up during a running turn, it compares the latest user input timestamp
+  and turn association in the local index. This query reads no message content.
+  It never queries prompts, first messages, previews, transcripts, error bodies or account IDs.
+  Name display requires a second opt-in. It uses explicit session names and, for project labels,
+  project IDs, local directory associations and registered roots. Names may reveal private
+  information to anyone viewing the screen or using an accessibility tool.
+  When a newer activity has no matching local turn, CodexPeek passes the affected
+  thread IDs to the local Codex app-server over stdio. It requests only the latest
+  turn per session (`thread/turns/list`, `limit=1`, `itemsView=notLoaded`) and retains
+  status and timestamps in memory. CodexPeek does not persist session data to
+  settings, history or diagnostics or send it to a remote service.
+  The worker does not install hooks, submit tasks, resume conversations or change Codex settings.
+  Selection of a usage profile does not change which system sessions appear.
 - When usage forecasting is enabled, a separate `%APPDATA%\CodexPeek\usage-history.json`
   file retains only successful observations: the internal profile ID, `Primary` or `Secondary`,
   usage percent, an optional reset timestamp, and the observation timestamp. It never retains
@@ -115,6 +133,18 @@ The complete storage layout, migration policy, and at-rest limitations are docum
   로그인을 바꾸지 않으며 프로필을 자동 선택·순환하지 않습니다.
 - 진단은 설정됨·정상·로그인 필요·요청 실패 같은 제한된 집계 개수만 노출합니다. 표시명, 내부 ID,
   관리 경로, 계정 정보, 인증 파일 내용, 원본 RPC payload는 기록하지 않습니다.
+
+### 로컬 세션 상태
+
+- 기본값은 꺼짐입니다. 활성화하면 시스템 Codex 홈의 `state_5.sqlite`와
+  `thread_history_1.sqlite`를 읽기 전용으로 엽니다. 되돌린 대화의 현재 기록 ID를 찾기 위해
+  DB에 저장된 기록 경로의 끝부분을 최대 112자까지 확인합니다. 해당 경로의 파일을 열거나
+  경로를 로그에 남기지 않습니다. 최신 사용자 활동에 해당하는 작업 기록이
+  뒤처진 세션만 로컬 Codex app-server의 표준 입출력으로 ID를 전달하여 재확인합니다.
+  진행 중 추가 입력은 본문을 읽지 않고 로컬 색인에서 기록 시각과 동일 작업 여부만 확인합니다.
+  `thread/turns/list`로 최신 작업 1개를 본문 항목 없이 요청하며 상태와 시각만 반영합니다.
+  세션 정보는 메모리에서만 처리하고 설정·기록·진단 파일에 저장하거나 외부로 전송하지 않습니다.
+  별도 이름 표시 옵션을 켜면 세션명과 프로젝트명이 화면이나 접근성 도구에 노출될 수 있습니다.
 
 ### 로컬 사용량 소진 예측 기록
 

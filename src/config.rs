@@ -101,6 +101,115 @@ pub enum TaskbarDisplayMode {
     Primary,
 }
 
+/// 이름 표시를 허용한 세션의 프로젝트 표시 방식입니다.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectDisplay {
+    /// 목록에 동일 프로젝트가 두 개 이상이면 제목 아래 묶습니다.
+    #[default]
+    Auto,
+    /// 각 세션 앞에 프로젝트 이름을 표시합니다.
+    Flat,
+    /// 프로젝트 이름을 숨깁니다.
+    Hidden,
+}
+
+/// 이 PC의 세션 상태 조회와 표시 정책입니다. 실제 세션 이름과 식별자는 저장하지 않습니다.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct SessionOptions {
+    /// 사용자가 로컬 Codex DB의 세션 상태 조회를 켠 경우에만 참입니다.
+    pub enabled: bool,
+    /// 세션 및 프로젝트 이름을 조회하고 툴팁에 표시할지 여부입니다.
+    pub names: bool,
+    /// 최근 종료된 세션을 목록에 포함할지 여부입니다.
+    pub recent: bool,
+    /// 프로젝트 제목을 제외하고 툴팁에 표시할 세션 수의 상한입니다.
+    pub max_rows: u8,
+    /// 이름을 표시할 때 적용할 프로젝트 표시 방식입니다.
+    pub projects: ProjectDisplay,
+    /// 참이면 최신순, 거짓이면 진행 중인 세션부터 표시합니다.
+    pub latest_first: bool,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            names: false,
+            recent: true,
+            max_rows: 3,
+            projects: ProjectDisplay::Auto,
+            latest_first: false,
+        }
+    }
+}
+
+/// 작업 표시줄과 위젯의 툴팁에서 표시할 사용량 영역입니다.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct TooltipOptions {
+    /// 한도와 초기화 정보를 표시합니다.
+    pub limits: bool,
+    /// 소비 속도 및 예측을 표시합니다.
+    pub pace: bool,
+    /// 일별 토큰 그래프를 표시합니다.
+    pub graph: bool,
+    /// 5시간 한도 창을 표시합니다.
+    pub five_hours: bool,
+    /// 7일 한도 창을 표시합니다.
+    pub seven_days: bool,
+    /// 한도 초기화 시각을 표시합니다.
+    pub reset_time: bool,
+    /// 한도 소비 속도를 표시합니다.
+    pub speed: bool,
+    /// 한도 소진 예측을 표시합니다.
+    pub forecast: bool,
+    /// 속도 및 예측의 계산 기준을 표시합니다.
+    pub basis: bool,
+    /// 그래프에 날짜를 표시합니다.
+    pub dates: bool,
+    /// 참이면 최근 7일, 거짓이면 최근 14일을 표시합니다.
+    pub graph_week: bool,
+    /// 그래프에 표시되는 기간의 토큰 합계를 표시합니다.
+    pub token_total: bool,
+}
+
+impl Default for TooltipOptions {
+    fn default() -> Self {
+        Self {
+            limits: true,
+            pace: true,
+            graph: true,
+            five_hours: true,
+            seven_days: true,
+            reset_time: true,
+            speed: true,
+            forecast: true,
+            basis: true,
+            dates: true,
+            graph_week: false,
+            token_total: false,
+        }
+    }
+}
+
+impl TooltipOptions {
+    /// 비어 있는 한도 기간과 속도 지표를 복원하고 세션이 꺼져 있으면 툴팁을 비워 두지 않습니다.
+    pub fn with_fallback(mut self, sessions_enabled: bool) -> Self {
+        if !self.five_hours && !self.seven_days {
+            self.five_hours = true;
+        }
+        if !self.speed && !self.forecast {
+            self.speed = true;
+        }
+        if !(sessions_enabled || self.limits || self.pace || self.graph) {
+            self.limits = true;
+        }
+        self
+    }
+}
+
 /// 영속화하는 사용자 환경설정입니다.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Settings {
@@ -143,6 +252,12 @@ pub struct Settings {
     /// 사용량 소진 예측 기록과 표시를 활성화할지 여부입니다.
     #[serde(default = "default_usage_forecast_enabled")]
     pub usage_forecast_enabled: bool,
+    /// 명시적으로 켠 경우에만 세션 정보를 읽습니다. 기존 설정에서는 꺼져 있습니다.
+    #[serde(default)]
+    pub sessions: SessionOptions,
+    /// 툴팁에 표시할 사용량 영역을 선택합니다.
+    #[serde(default)]
+    pub tooltip: TooltipOptions,
     /// 사용량을 조회할 프로필 목록과 현재 선택 상태입니다.
     pub usage_profiles: UsageProfileCatalog,
 }
@@ -187,6 +302,8 @@ impl LegacySettingsV1 {
             unofficial_build_warning_version: None,
             show_remaining_percent: self.show_remaining_percent,
             usage_forecast_enabled: default_usage_forecast_enabled(),
+            sessions: SessionOptions::default(),
+            tooltip: TooltipOptions::default(),
             usage_profiles: UsageProfileCatalog::default(),
         })
     }
@@ -221,6 +338,8 @@ impl Default for Settings {
             dismissed_update_version: None,
             unofficial_build_warning_version: None,
             usage_forecast_enabled: default_usage_forecast_enabled(),
+            sessions: SessionOptions::default(),
+            tooltip: TooltipOptions::default(),
             usage_profiles: UsageProfileCatalog::default(),
         }
     }
@@ -232,6 +351,8 @@ impl Settings {
             || !matches!(self.refresh_interval_minutes, 1 | 5 | 10 | 15 | 30)
             || self.taskbar_offset < 0
             || self.taskbar_offset > MAX_LOGICAL_COORDINATE
+            || !(2..=5).contains(&self.sessions.max_rows)
+            || self.tooltip.with_fallback(self.sessions.enabled) != self.tooltip
             || self.usage_profiles.validate().is_err()
         {
             return Err(io::Error::new(
@@ -510,6 +631,76 @@ mod settings_root_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn existing_settings_never_opt_into_local_session_reads() {
+        let mut value = serde_json::to_value(super::Settings::default()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("sessions");
+        object.remove("tooltip");
+        let settings: super::Settings = serde_json::from_value(value).unwrap();
+        assert!(!settings.sessions.enabled && !settings.sessions.names);
+        assert_eq!(settings.sessions.max_rows, 3);
+        assert_eq!(settings.sessions.projects, super::ProjectDisplay::Auto);
+        assert!(settings.tooltip.limits && settings.tooltip.pace && settings.tooltip.graph);
+        settings.validate().unwrap();
+    }
+
+    #[test]
+    fn tooltip_details_are_backward_compatible_and_keep_sections_nonempty() {
+        let old: super::TooltipOptions =
+            serde_json::from_str(r#"{"limits":true,"pace":true,"graph":true}"#).unwrap();
+        assert_eq!(old, super::TooltipOptions::default());
+        assert!(old.five_hours && old.seven_days && old.speed && old.forecast);
+        assert!(old.dates && old.reset_time && old.basis);
+        assert!(!old.graph_week && !old.token_total);
+        let invalid = super::TooltipOptions {
+            five_hours: false,
+            seven_days: false,
+            speed: false,
+            forecast: false,
+            ..old
+        };
+        assert!(invalid.with_fallback(false).five_hours);
+        assert!(invalid.with_fallback(true).speed);
+    }
+
+    #[test]
+    fn session_preferences_round_trip_and_invalid_combinations_are_rejected() {
+        let root = TestRoot::new("session-preferences");
+        let store = super::SettingsStore::for_root(&root.0);
+        let mut settings = super::Settings {
+            sessions: super::SessionOptions {
+                enabled: true,
+                names: true,
+                projects: super::ProjectDisplay::Hidden,
+                max_rows: 5,
+                recent: false,
+                latest_first: true,
+            },
+            tooltip: super::TooltipOptions {
+                limits: false,
+                pace: false,
+                graph: false,
+                graph_week: true,
+                token_total: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        store.save(&settings).unwrap();
+        assert_eq!(store.load().unwrap(), settings);
+        settings.sessions.enabled = false;
+        assert!(store.save(&settings).is_err());
+        settings.tooltip = settings.tooltip.with_fallback(false);
+        assert!(settings.tooltip.limits);
+        store.save(&settings).unwrap();
+        for count in [0, 1, 6, u8::MAX] {
+            settings.sessions.max_rows = count;
+            assert!(store.save(&settings).is_err());
+        }
+        assert_eq!(store.load().unwrap().sessions.max_rows, 5);
     }
 
     #[test]

@@ -309,6 +309,10 @@ pub enum UiAction {
     ToggleShowRemaining,
     /// 사용량 소진 예측 기록과 계산을 전환합니다.
     ToggleUsageForecast,
+    /// 세션 감시 및 목록 표시 정책을 바꿉니다.
+    SetSessionOptions(crate::SessionOptions),
+    /// 툴팁에 표시할 사용량 영역을 바꿉니다.
+    SetTooltipOptions(crate::TooltipOptions),
     /// 저장된 사용량 소진 예측 기록을 삭제합니다.
     ClearUsageHistory,
     /// 작업표시줄 위젯을 표시할 모니터 범위를 변경합니다.
@@ -580,10 +584,13 @@ pub struct ConsumptionPaceView {
     pub summary: String,
     /// 준비된 측정치의 관측량과 초기화 시 예상 결과입니다.
     pub detail: Option<String>,
+    /// 팝업에서 독립적으로 선택할 관측 기준, 시간당 사용량, 초기화 시점 예측입니다.
+    /// 측정이 끝나지 않았거나 짧은 표현을 지원하지 않는 언어에는 없습니다.
+    pub compact: Option<(String, String, String)>,
 }
 
 /// Windows UI가 렌더링하는 불변 상태 복사본입니다.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct WidgetViewModel {
     /// 플로팅 위젯에 항상 표시할 선택된 사용량 프로필 이름입니다.
     pub usage_profile_label: String,
@@ -613,6 +620,21 @@ pub struct WidgetViewModel {
     pub daily_usage: Vec<DailyUsage>,
     /// app-server가 반환한 최근 14일의 실제 토큰 사용량입니다.
     pub daily_token_usage: Vec<DailyTokenUsage>,
+    /// 세션 감시가 켜져 있을 때 사용되는 읽기 전용 표시 캐시입니다.
+    pub sessions: Option<std::sync::Arc<crate::SessionPanel>>,
+    /// 사용량 툴팁에서 보이는 영역입니다.
+    pub tooltip: crate::TooltipOptions,
+}
+
+// 텍스트 툴팁에는 동의한 세션 이름이 들어갈 수 있어 디버그 출력에서는 뺍니다.
+impl std::fmt::Debug for WidgetViewModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WidgetViewModel")
+            .field("data_state", &self.data_state)
+            .field("is_stale", &self.is_stale)
+            .field("sessions", &self.sessions)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Codex app-server가 제공한 ChatGPT 브라우저 로그인 URL인지 확인합니다.
@@ -663,6 +685,10 @@ pub struct UiSettings {
     pub show_remaining_percent: bool,
     /// 사용량 소진 예측 기록과 표시가 활성화되어 있는지 여부입니다.
     pub usage_forecast_enabled: bool,
+    /// 세션 상태 조회와 표시 정책입니다.
+    pub sessions: crate::SessionOptions,
+    /// 사용량 툴팁 표시 정책입니다.
+    pub tooltip: crate::TooltipOptions,
     /// Codex 로그인이 필요해 트레이 메뉴에 로그인 동작을 표시할지 여부입니다.
     pub login_required: bool,
     /// 트레이와 프로필 관리 UI에 표시할 비민감 프로필 목록입니다.

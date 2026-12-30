@@ -540,6 +540,7 @@ struct AppRuntime {
     profile_settings: Option<ProfileSettingsService>,
     profile_poller: Option<ProfilePollingService>,
     usage_forecast: Option<Arc<UsageForecastService>>,
+    sessions: crate::sessions::SessionMonitor,
     profile_state: std::sync::Mutex<ProfileRuntimeState>,
     diagnostics: Option<AsyncDiagnosticWriter>,
     startup_hidden: bool,
@@ -578,7 +579,7 @@ impl AppRuntime {
         }
         let profile_state = ProfileRuntimeState::new(runtime_settings, root);
         let selected = profile_state.settings().usage_profiles.selected();
-        let provider: Arc<dyn crate::codex::ProfileAccountProvider> = usage_provider;
+        let provider: Arc<dyn crate::codex::ProfileAccountProvider> = usage_provider.clone();
         let usage_forecast = Arc::new(UsageForecastService::start(
             history_store,
             contexts.iter().map(ProfileExecutionContext::id),
@@ -604,6 +605,11 @@ impl AppRuntime {
             profile_settings: Some(profile_settings),
             profile_poller: Some(profile_poller),
             usage_forecast: Some(usage_forecast),
+            sessions: crate::sessions::SessionMonitor::new(
+                profile_state.settings().sessions,
+                effective_language(profile_state.settings().language),
+                usage_provider,
+            ),
             profile_state: std::sync::Mutex::new(profile_state),
             diagnostics: Some(diagnostics),
             startup_hidden,
@@ -948,6 +954,7 @@ impl AppRuntime {
     }
 
     fn shutdown(&mut self) {
+        self.sessions.stop();
         if let Some(poller) = self.profile_poller.take() {
             poller.stop();
         }
@@ -1098,12 +1105,83 @@ impl UiBackend for AppRuntime {
             reset_credits_text.as_deref(),
         );
         let usage_profile_label = selected_usage_profile_label(&settings, language);
-        let details = append_consumption_pace_tooltip(&taskbar.tooltip, &consumption_pace);
-        let details =
-            append_forecast_tooltip(&details, primary.as_ref(), secondary.as_ref(), language);
-        let taskbar_tooltip = profile_taskbar_tooltip(&usage_profile_label, &details, language);
+        let sessions = self.sessions.snapshot();
+        let tooltip = settings.tooltip;
+        let mut details = if !tooltip.limits {
+            String::new()
+        } else if tooltip.five_hours && tooltip.seven_days && tooltip.reset_time {
+            taskbar.tooltip
+        } else {
+            let mut lines = Vec::new();
+            for row in [
+                primary.as_ref().filter(|_| tooltip.five_hours),
+                secondary.as_ref().filter(|_| tooltip.seven_days),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                lines.push(format!("{} · {}", row.label, row.percent_text));
+                if tooltip.reset_time && !row.reset_text.is_empty() {
+                    lines.push(format!("{} · {}", reset_at_label(language), row.reset_text));
+                }
+            }
+            lines.extend(reset_credits_text.iter().cloned());
+            lines.push(status.clone());
+            lines.join("\n")
+        };
+        if tooltip.pace && tooltip.speed {
+            if tooltip.basis {
+                details = append_consumption_pace_tooltip(&details, &consumption_pace);
+            } else {
+                details.push_str("\n\n");
+                details.push_str(&consumption_pace.summary);
+            }
+        }
+        if tooltip.pace && tooltip.forecast {
+            details =
+                append_forecast_tooltip(&details, primary.as_ref(), secondary.as_ref(), language);
+        }
+        if tooltip.graph && !daily_token_usage.is_empty() {
+            let days = if tooltip.graph_week { 7 } else { 14 };
+            let series = &daily_token_usage[daily_token_usage.len().saturating_sub(days)..];
+            details.push_str("\n\n");
+            details.push_str(crate::localization::localized_daily_token_usage_label(
+                language,
+            ));
+            if tooltip.token_total {
+                let tokens = series.iter().fold(0u64, |n, d| n.saturating_add(d.tokens));
+                details.push_str(" · ");
+                details.push_str(&crate::localization::localized_token_sum(language, tokens));
+            }
+            if tooltip.dates {
+                for day in series {
+                    details.push_str(&format!("\n{} · {}", day.start_date, day.tokens));
+                }
+            }
+        }
+        let mut taskbar_tooltip = sessions
+            .as_ref()
+            .map(|p| p.plain_text())
+            .unwrap_or_default();
+        if !details.is_empty() || taskbar_tooltip.is_empty() {
+            if !taskbar_tooltip.is_empty() {
+                taskbar_tooltip.push_str("\n\n");
+            }
+            let fallback = if details.is_empty() {
+                localized_text(LocalizationKey::Unavailable, language)
+            } else {
+                details.trim_start()
+            };
+            taskbar_tooltip.push_str(&profile_taskbar_tooltip(
+                &usage_profile_label,
+                fallback,
+                language,
+            ));
+        }
         let data_state = data_state_for_snapshot(&snapshot, runtime_login_required);
         WidgetViewModel {
+            sessions,
+            tooltip,
             usage_profile_label,
             primary,
             secondary,
@@ -1182,7 +1260,28 @@ impl UiBackend for AppRuntime {
                 let _ = self.profile_poller().set_auto_auth_refresh(enabled);
             }
             UiAction::SetLanguage(language) => {
-                self.with_settings_mut(|settings| settings.language = language)
+                self.with_settings_mut(|settings| settings.language = language);
+                self.sessions.configure(
+                    self.settings_snapshot().sessions,
+                    effective_language(language),
+                );
+            }
+            UiAction::SetSessionOptions(options) => {
+                if (2..=5).contains(&options.max_rows) {
+                    self.with_settings_mut(|settings| {
+                        settings.sessions = options;
+                        settings.tooltip = settings.tooltip.with_fallback(options.enabled);
+                    });
+                    self.sessions.configure(
+                        options,
+                        effective_language(self.settings_snapshot().language),
+                    );
+                }
+            }
+            UiAction::SetTooltipOptions(options) => {
+                self.with_settings_mut(|settings| {
+                    settings.tooltip = options.with_fallback(settings.sessions.enabled);
+                });
             }
             UiAction::RunDiagnostics => {
                 self.record_profile_diagnostics();
@@ -1348,6 +1447,8 @@ fn ui_settings(
         update_status,
         show_remaining_percent: settings.show_remaining_percent,
         usage_forecast_enabled: settings.usage_forecast_enabled,
+        sessions: settings.sessions,
+        tooltip: settings.tooltip,
         login_required,
         usage_profiles: usage_profile_views(
             settings,
@@ -1729,6 +1830,7 @@ fn consumption_pace_view(
             state: ConsumptionPaceState::Disabled,
             summary: localized_text(LocalizationKey::UsagePaceDisabled, language).to_owned(),
             detail: None,
+            compact: None,
         };
     }
 
@@ -1743,6 +1845,7 @@ fn consumption_pace_view(
             summary: localized_text(LocalizationKey::UsageForecastInsufficientActivity, language)
                 .to_owned(),
             detail: None,
+            compact: None,
         },
         Some(ConsumptionPaceAssessment::Ready(metrics)) => {
             let (state, key) = match metrics.level {
@@ -1759,33 +1862,39 @@ fn consumption_pace_view(
                 }
             };
             let duration = pace_duration_text(metrics.observation_span, language);
+            let rate = compact_decimal(metrics.hourly_rate, language);
+            let remaining = compact_decimal(metrics.expected_remaining_percent_at_reset, language);
+            let fast = metrics.level == ConsumptionPaceLevel::Fast;
             let recent = localized_text(LocalizationKey::UsagePaceRecentActivity, language)
                 .replace("{duration}", &duration)
                 .replace("{rise}", &compact_decimal(metrics.total_rise, language))
-                .replace("{rate}", &compact_decimal(metrics.hourly_rate, language));
-            let outcome = if metrics.level == ConsumptionPaceLevel::Fast {
+                .replace("{rate}", &rate);
+            let outcome = if fast {
                 localized_text(LocalizationKey::UsagePaceBeforeReset, language).to_owned()
             } else {
-                localized_text(LocalizationKey::UsagePaceExpectedRemaining, language).replace(
-                    "{percent}",
-                    &compact_decimal(metrics.expected_remaining_percent_at_reset, language),
-                )
+                localized_text(LocalizationKey::UsagePaceExpectedRemaining, language)
+                    .replace("{percent}", &remaining)
             };
             ConsumptionPaceView {
                 state,
                 summary: localized_text(key, language).to_owned(),
                 detail: Some(format!("{recent}\n{outcome}")),
+                compact: crate::localization::compact_pace_text(
+                    language, &duration, &rate, &remaining, fast,
+                ),
             }
         }
         Some(ConsumptionPaceAssessment::Unavailable) => ConsumptionPaceView {
             state: ConsumptionPaceState::Unavailable,
             summary: localized_text(LocalizationKey::UsagePaceUnavailable, language).to_owned(),
             detail: None,
+            compact: None,
         },
         Some(ConsumptionPaceAssessment::Exhausted) => ConsumptionPaceView {
             state: ConsumptionPaceState::Exhausted,
             summary: localized_text(LocalizationKey::UsageForecastExhausted, language).to_owned(),
             detail: None,
+            compact: None,
         },
     }
 }
@@ -1820,6 +1929,7 @@ fn measuring_pace_view(
         state: ConsumptionPaceState::Measuring,
         summary,
         detail: None,
+        compact: None,
     }
 }
 
@@ -3175,6 +3285,7 @@ mod tests {
             profile_settings: Some(profile_settings),
             profile_poller: Some(profile_poller),
             usage_forecast: Some(usage_forecast),
+            sessions: crate::sessions::SessionMonitor::default(),
             profile_state: std::sync::Mutex::new(ProfileRuntimeState::new(
                 settings,
                 UsageProfileRoot::new(store.root().to_path_buf()),
@@ -3877,6 +3988,14 @@ mod tests {
         );
 
         assert_eq!(view.state, ConsumptionPaceState::Comfortable);
+        assert_eq!(
+            view.compact,
+            Some((
+                "최근 2시간 기준".into(),
+                "시간당 1.5% 사용".into(),
+                "초기화 시 42% 남을 전망".into(),
+            ))
+        );
         assert_eq!(view.summary, "소비 속도: 여유");
         assert_eq!(
             view.detail.as_deref(),
@@ -3922,6 +4041,9 @@ mod tests {
         );
         assert_eq!(exhausted.state, ConsumptionPaceState::Exhausted);
         assert_eq!(exhausted.summary, "한도 소진됨");
+        for view in [measuring, unavailable, disabled, exhausted] {
+            assert!(view.compact.is_none());
+        }
     }
 
     #[test]
@@ -3949,6 +4071,7 @@ mod tests {
     fn pace_tooltip_omits_primary_only_forecast() {
         let pace = ConsumptionPaceView {
             state: ConsumptionPaceState::Comfortable,
+            compact: None,
             summary: "Usage pace: Comfortable".to_owned(),
             detail: Some(
                 "Used 3% over the last 2 hours · about 1.5% per hour\n\

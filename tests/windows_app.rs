@@ -85,6 +85,7 @@ fn measuring_pace_view() -> ConsumptionPaceView {
         state: ConsumptionPaceState::Measuring,
         summary: String::new(),
         detail: None,
+        compact: None,
     }
 }
 
@@ -117,9 +118,12 @@ fn taskbar_view(
             state: pace_state,
             summary: String::new(),
             detail: None,
+            compact: None,
         },
         daily_usage: Vec::new(),
         daily_token_usage: Vec::new(),
+        sessions: None,
+        tooltip: Default::default(),
     }
 }
 
@@ -1033,6 +1037,24 @@ fn tray_menu_entries_localize_english_labels_and_preserve_state() {
                 "Clear usage forecast history".to_string(),
                 false
             ),
+            (
+                1100,
+                "Monitor sessions (read-only local Codex DB)".to_string(),
+                false
+            ),
+            (1110, "Usage limits".to_string(), true),
+            (1111, "Pace and forecast".to_string(), true),
+            (1112, "Token usage chart".to_string(), true),
+            (1130, "5 hours".to_string(), true),
+            (1131, "7 days".to_string(), true),
+            (1132, "Reset time".to_string(), true),
+            (1140, "Spending pace".to_string(), true),
+            (1141, "Forecast".to_string(), true),
+            (1142, "Calculation basis".to_string(), true),
+            (1150, "Last 7 days".to_string(), false),
+            (1151, "Last 14 days".to_string(), true),
+            (1152, "Token total".to_string(), false),
+            (1153, "Dates".to_string(), true),
             (MENU_AUTOSTART, "Start with Windows".to_string(), true),
             (MENU_STARTUP_WIDGET, "Show widget".to_string(), false),
             (MENU_STARTUP_TRAY, "Tray only".to_string(), true),
@@ -1137,6 +1159,8 @@ fn tray_settings(language: Language) -> UiSettings {
         update_status: UpdatePresentationStatus::Failed,
         show_remaining_percent: true,
         usage_forecast_enabled: true,
+        sessions: Default::default(),
+        tooltip: Default::default(),
         login_required: false,
         usage_profiles: vec![UsageProfileView {
             account_email: None,
@@ -1298,6 +1322,8 @@ fn detached_widget_persistently_consumes_the_selected_profile_label() {
         consumption_pace: measuring_pace_view(),
         daily_usage: Vec::new(),
         daily_token_usage: Vec::new(),
+        sessions: None,
+        tooltip: Default::default(),
     };
     let attached = widget_surface_layout(208, 48, 96, true);
     let detached = widget_surface_layout(208, 48, 96, false);
@@ -1755,6 +1781,8 @@ fn attachment_failure_keeps_one_detached_widget_and_later_reuses_it() {
         consumption_pace: measuring_pace_view(),
         daily_usage: Vec::new(),
         daily_token_usage: Vec::new(),
+        sessions: None,
+        tooltip: Default::default(),
     };
     let surface = widget_surface_layout(208, 72, 96, false);
     assert_eq!(profile_header_text(&view, surface), Some("Work"));
@@ -1825,6 +1853,8 @@ fn partial_multi_monitor_failure_keeps_one_fallback_and_reuses_every_live_window
         consumption_pace: measuring_pace_view(),
         daily_usage: Vec::new(),
         daily_token_usage: Vec::new(),
+        sessions: None,
+        tooltip: Default::default(),
     };
     let detached = widget_surface_layout(208, 72, 96, false);
     assert_eq!(profile_header_text(&view, detached), Some("Work"));
