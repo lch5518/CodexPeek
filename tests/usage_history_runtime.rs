@@ -86,6 +86,39 @@ fn history_store_round_trips_only_validated_sample_fields() {
 }
 
 #[test]
+fn history_round_trips_profiles_with_and_without_reset_times() {
+    let root = TestRoot::new("optional-reset");
+    let store = UsageHistoryStore::for_root(&root.0);
+    let now = at(2_000_000);
+    let mut history = UsageHistory::default();
+    for (profile, reset) in [
+        (UsageProfileId::System, Some(at(2_000_600))),
+        (UsageProfileId::Managed(1), None),
+    ] {
+        let reading = sample(profile, WindowKind::Secondary, 37.5, reset, now, now);
+        assert!(history.record(reading, now).unwrap().is_added());
+    }
+    store.save(&history, now).unwrap();
+
+    assert_eq!(store.load(now).unwrap().samples(), history.samples());
+    assert!(store.path().is_file());
+}
+
+#[test]
+fn history_rejects_an_unrepresentable_reset_instead_of_treating_it_as_absent() {
+    let root = TestRoot::new("invalid-reset");
+    let store = UsageHistoryStore::for_root(&root.0);
+    fs::write(
+        store.path(),
+        br#"{"schema_version":1,"samples":[{"profile_id":"system","window_kind":"primary","used_percent":10,"resets_at":18446744073709551615,"observed_at":2000000}]}"#,
+    )
+    .unwrap();
+
+    assert!(store.load(at(2_000_000)).unwrap().samples().is_empty());
+    assert!(!store.path().exists());
+}
+
+#[test]
 fn daily_usage_groups_samples_and_returns_daily_increase() {
     let now = at(3 * 86_400);
     let mut history = UsageHistory::default();
