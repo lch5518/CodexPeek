@@ -118,13 +118,7 @@ impl UsageForecastService {
         let (controls, control_receiver) = mpsc::channel();
         let worker_shared = Arc::clone(&shared);
         let worker = thread::spawn(move || {
-            worker_loop(
-                store,
-                policy,
-                worker_shared,
-                sample_receiver,
-                control_receiver,
-            )
+            worker_loop(store, worker_shared, sample_receiver, control_receiver)
         });
         Self {
             samples,
@@ -133,6 +127,12 @@ impl UsageForecastService {
             shared,
             worker: Mutex::new(Some(worker)),
         }
+    }
+
+    /// 폴링 간격을 변경하고 기존 예측과 소비 속도의 신선도 판정에 즉시 반영합니다.
+    /// 이력과 캐시된 분석 결과는 유지합니다.
+    pub fn set_refresh_interval(&self, interval: Duration) {
+        lock(&self.shared).policy = ForecastPolicy::new(interval);
     }
 
     /// 새 프로필을 이력 수집·예측 대상으로 등록합니다.
@@ -305,7 +305,6 @@ impl Drop for UsageForecastService {
 
 fn worker_loop(
     store: UsageHistoryStore,
-    policy: ForecastPolicy,
     shared: Arc<Mutex<ForecastShared>>,
     sample_receiver: mpsc::Receiver<ForecastSample>,
     control_receiver: mpsc::Receiver<ForecastControl>,
@@ -361,7 +360,6 @@ fn worker_loop(
             &mut history,
             &mut dirty,
             &mut save_due,
-            policy,
             &shared,
         );
         if stop {
@@ -373,7 +371,6 @@ fn worker_loop(
                     &mut history,
                     &mut dirty,
                     &mut save_due,
-                    policy,
                     &shared,
                 );
             }
@@ -383,7 +380,6 @@ fn worker_loop(
                 &mut history,
                 &mut dirty,
                 &mut save_due,
-                policy,
                 &shared,
             );
             save_on_shutdown(&store, &history, dirty, &shared);
@@ -402,7 +398,6 @@ fn worker_loop(
                 &mut history,
                 &mut dirty,
                 &mut save_due,
-                policy,
                 &shared,
             ),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -424,7 +419,6 @@ fn worker_loop(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn defer_or_process_sample(
     sample: ForecastSample,
     active: &HashMap<UsageProfileId, u64>,
@@ -432,7 +426,6 @@ fn defer_or_process_sample(
     history: &mut UsageHistory,
     dirty: &mut bool,
     save_due: &mut Option<SystemTime>,
-    policy: ForecastPolicy,
     shared: &Arc<Mutex<ForecastShared>>,
 ) {
     if !sample_is_current(shared, sample.profile_id, sample.generation) {
@@ -444,17 +437,15 @@ fn defer_or_process_sample(
         }
         return;
     }
-    process_current_sample(sample, history, dirty, save_due, policy, shared);
+    process_current_sample(sample, history, dirty, save_due, shared);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn drain_pending_samples(
     pending: &mut VecDeque<ForecastSample>,
     active: &HashMap<UsageProfileId, u64>,
     history: &mut UsageHistory,
     dirty: &mut bool,
     save_due: &mut Option<SystemTime>,
-    policy: ForecastPolicy,
     shared: &Arc<Mutex<ForecastShared>>,
 ) {
     let mut deferred = VecDeque::with_capacity(pending.len());
@@ -463,7 +454,7 @@ fn drain_pending_samples(
             continue;
         }
         if active.get(&sample.profile_id) == Some(&sample.generation) {
-            process_current_sample(sample, history, dirty, save_due, policy, shared);
+            process_current_sample(sample, history, dirty, save_due, shared);
         } else {
             deferred.push_back(sample);
         }
@@ -476,7 +467,6 @@ fn process_current_sample(
     history: &mut UsageHistory,
     dirty: &mut bool,
     save_due: &mut Option<SystemTime>,
-    policy: ForecastPolicy,
     shared: &Arc<Mutex<ForecastShared>>,
 ) {
     if record_usage(
@@ -495,7 +485,6 @@ fn process_current_sample(
         sample.generation,
         &sample.usage,
         sample.observed_at,
-        policy,
         shared,
     );
 }
@@ -557,9 +546,9 @@ fn cache_usage(
     generation: u64,
     usage: &CodexUsage,
     observed_at: SystemTime,
-    policy: ForecastPolicy,
     shared: &Arc<Mutex<ForecastShared>>,
 ) {
+    let policy = lock(shared).policy;
     for window in [usage.primary.as_ref(), usage.secondary.as_ref()]
         .into_iter()
         .flatten()

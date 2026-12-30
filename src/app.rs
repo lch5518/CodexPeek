@@ -1151,6 +1151,8 @@ impl UiBackend for AppRuntime {
                         settings.refresh_interval_minutes = minutes;
                     });
                     let _ = self.profile_poller().set_refresh_interval(minutes);
+                    self.usage_forecast()
+                        .set_refresh_interval(Duration::from_secs(u64::from(minutes) * 60));
                 }
             }
             UiAction::SetRefreshInterval(_) => {}
