@@ -7,12 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use semver::Version;
+
 use crate::{
     codex::process::{version_plan, ProcessGuard},
     UsageError,
 };
 
-const MINIMUM_VERSION: (u64, u64, u64) = (0, 141, 0);
+const MINIMUM_VERSION: Version = Version::new(0, 141, 0);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,16 +59,21 @@ pub(crate) fn locate_cli(deadline: Instant) -> Result<CliCandidate, UsageError> 
     let mut candidates = gather_candidates(deadline)?;
     candidates.sort_by_key(|candidate| candidate_priority(candidate.kind));
 
+    // 기존에 사용하던 정식 CLI를 우선하고 미리보기만 설치된 환경도 지원합니다.
+    let mut preview = None;
     let mut saw_unsupported_version = false;
     for candidate in candidates {
         match verify_version(&candidate, deadline)? {
-            Some(version) if version >= MINIMUM_VERSION => return Ok(candidate),
-            Some(_) => saw_unsupported_version = true,
-            None => {}
+            Some(version) if version < MINIMUM_VERSION => saw_unsupported_version = true,
+            Some(version) if version.pre.is_empty() => return Ok(candidate),
+            Some(_) if preview.is_none() => preview = Some(candidate),
+            _ => {}
         }
     }
 
-    if saw_unsupported_version {
+    if let Some(candidate) = preview {
+        Ok(candidate)
+    } else if saw_unsupported_version {
         Err(UsageError::UnsupportedCli)
     } else {
         Err(UsageError::CliNotFound)
@@ -82,21 +89,14 @@ pub(crate) const fn candidate_priority(kind: CandidateKind) -> u8 {
     }
 }
 
-pub(crate) fn parse_version(output: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_version(output: &str) -> Option<Version> {
     let token = output.split_whitespace().find(|token| {
         token
             .as_bytes()
             .first()
             .is_some_and(|byte| byte.is_ascii_digit())
     })?;
-    let mut parts = token.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch))
+    Version::parse(token).ok()
 }
 
 fn gather_candidates(deadline: Instant) -> Result<Vec<CliCandidate>, UsageError> {
@@ -176,7 +176,7 @@ fn path_candidates() -> Vec<PathBuf> {
 fn verify_version(
     candidate: &CliCandidate,
     deadline: Instant,
-) -> Result<Option<(u64, u64, u64)>, UsageError> {
+) -> Result<Option<Version>, UsageError> {
     ensure_deadline(deadline)?;
     let probe_deadline = deadline.min(Instant::now() + VERSION_TIMEOUT);
     let plan = version_plan(candidate.kind, candidate.path.clone());
@@ -202,7 +202,8 @@ fn ensure_deadline(deadline: Instant) -> Result<(), UsageError> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{candidate_priority, parse_version, CandidateKind};
+    use super::{candidate_priority, parse_version, CandidateKind, MINIMUM_VERSION};
+    use semver::Version;
 
     #[test]
     fn candidates_prefer_native_then_direct_then_command_then_powershell() {
@@ -221,9 +222,22 @@ mod tests {
 
     #[test]
     fn version_parser_accepts_codex_prefix_and_rejects_invalid_output() {
-        assert_eq!(parse_version("codex 0.141.0\n"), Some((0, 141, 0)));
-        assert_eq!(parse_version("0.142.1"), Some((0, 142, 1)));
+        assert_eq!(
+            parse_version("codex 0.141.0\n"),
+            Some(Version::new(0, 141, 0))
+        );
+        assert_eq!(parse_version("0.142.1"), Some(Version::new(0, 142, 1)));
         assert_eq!(parse_version("codex development"), None);
+    }
+
+    #[test]
+    fn version_parser_recognizes_preview_builds_and_respects_the_minimum_release() {
+        assert!(parse_version("codex-cli 0.180.0-alpha.5.1\n").unwrap() > MINIMUM_VERSION);
+        assert!(parse_version("codex-cli 0.141.0-rc.1").unwrap() < MINIMUM_VERSION);
+        assert!(parse_version("codex-cli 0.171.0+windows.1").is_some());
+        for invalid in ["0.180.0-", "0.180.0-alpha..1", "0.180.0.1", "0.180.0oops"] {
+            assert!(parse_version(invalid).is_none());
+        }
     }
 
     #[test]
